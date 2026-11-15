@@ -1,143 +1,100 @@
 #!/usr/bin/env bash
+# Verify that every pinned version agrees across the Dockerfiles, lockfile
+# manifests, Compose files, workflows and the market allowlist.
+#   bash scripts/check-version-consistency.sh DSH_VERSION IMAGE_VERSION PNPM_VERSION DSH_MARKET_VERSION NODE_IMAGE
 set -Eeuo pipefail
 
 dsh_version="${1:?missing DSH version}"
 image_version="${2:?missing image version}"
 pnpm_version="${3:?missing pnpm version}"
-market_version="${4:?missing market version}"
-market_image_version="${5:?missing market image version}"
-browser_plugin_version="${6:?missing browser plugin version}"
-ungoogled_chromium_version="${7:?missing ungoogled-chromium version}"
-ungoogled_image_version="${8:?missing ungoogled image version}"
-ungoogled_amd64_sha256="${9:?missing ungoogled-chromium amd64 sha256}"
-ungoogled_arm64_sha256="${10:?missing ungoogled-chromium arm64 sha256}"
-bwrap_image_version="${11:?missing bubblewrap image version}"
-caddy_version="${12:?missing Caddy version}"
+market_version="${4:?missing dshmarket version}"
+node_image="${5:?missing pinned Node.js base image}"
+market_image_version="${image_version}-market"
+superagent_image_version="${image_version}-superagent"
+repository="ghcr.io/cc-gkb/deepseek-harness-hardened"
 
+failures=0
 require_literal() {
   local file="$1"
   local literal="$2"
   if ! grep -F --quiet -- "${literal}" "${file}"; then
     printf 'version consistency check failed: %s does not contain %s\n' "${file}" "${literal}" >&2
-    return 1
+    failures=$((failures + 1))
+  fi
+}
+json_value() {
+  node -e 'const v = process.argv[2].split(".").reduce((o, k) => o?.[k], require(require("path").resolve(process.argv[1]))); process.stdout.write(String(v))' "$1" "$2"
+}
+require_json() {
+  local file="$1" path="$2" expected="$3" actual
+  actual="$(json_value "${file}" "${path}")"
+  if [[ "${actual}" != "${expected}" ]]; then
+    printf 'version consistency check failed: %s %s is %s, expected %s\n' "${file}" "${path}" "${actual}" "${expected}" >&2
+    failures=$((failures + 1))
   fi
 }
 
+if [[ ! "${node_image}" =~ @sha256:[0-9a-f]{64}$ ]]; then
+  echo "version consistency check failed: NODE_IMAGE must be pinned by digest: ${node_image}" >&2
+  exit 1
+fi
+
+# Default image
+require_literal Dockerfile "ARG NODE_IMAGE=${node_image}"
 require_literal Dockerfile "ARG DSH_VERSION=${dsh_version}"
-require_literal Dockerfile "ARG IMAGE_VERSION=${image_version}"
 require_literal Dockerfile "ARG PNPM_VERSION=${pnpm_version}"
-require_literal Dockerfile '"@deepseek-ai/dsh-browser-use@${DSH_VERSION}"'
-require_literal Dockerfile '"@deepseek-ai/dsh-experimental-browser-use-playwright-mcp@${DSH_VERSION}"'
-require_literal Dockerfile 'COPY scripts/dsh-container /usr/local/bin/dsh'
+require_literal Dockerfile "ARG IMAGE_VERSION=${image_version}"
+require_literal Dockerfile 'npm ci --omit=dev --no-audit --no-fund --strict-allow-scripts'
+require_literal Dockerfile 'COPY --chmod=0755 scripts/dsh-container /usr/local/bin/dsh'
 require_literal Dockerfile 'COPY scripts/dsh-web-relay.cjs /opt/deepseek-harness/dsh-web-relay.cjs'
 require_literal web.cordis.patch.yml "host: '127.0.0.1'"
 require_literal web.market.cordis.patch.yml "host: '127.0.0.1'"
-require_literal Dockerfile "ARG NODE_IMAGE=docker.io/library/node:24-trixie"
-require_literal Dockerfile "ARG UNGOOGLED_CHROMIUM_VERSION=${ungoogled_chromium_version}"
-require_literal Dockerfile "ARG UNGOOGLED_CHROMIUM_AMD64_SHA256=${ungoogled_amd64_sha256}"
-require_literal Dockerfile "ARG UNGOOGLED_CHROMIUM_ARM64_SHA256=${ungoogled_arm64_sha256}"
-require_literal Dockerfile.market "ARG NODE_IMAGE=docker.io/library/node:24-trixie"
-require_literal Dockerfile.market "ARG BASE_IMAGE=docker.io/runzhliu/deepseek-harness:${image_version}"
+require_json image/dsh/package.json 'dependencies.@deepseek-ai/dsh' "${dsh_version}"
+require_json image/dsh/package.json dependencies.pnpm "${pnpm_version}"
+require_json image/dsh/package-lock.json 'packages.node_modules/@deepseek-ai/dsh.version' "${dsh_version}"
+require_json image/dsh/package-lock.json 'packages.node_modules/pnpm.version' "${pnpm_version}"
+require_json image/browser-use/package.json 'dependencies.@deepseek-ai/dsh-browser-use' "${dsh_version}"
+require_json image/browser-use/package.json 'dependencies.@deepseek-ai/dsh-experimental-browser-use-playwright-mcp' "${dsh_version}"
+
+# Market image
+require_literal Dockerfile.market "ARG NODE_IMAGE=${node_image}"
+require_literal Dockerfile.market "ARG BASE_IMAGE=${repository}@sha256:"
 require_literal Dockerfile.market "ARG DSH_MARKET_VERSION=${market_version}"
 require_literal Dockerfile.market "ARG MARKET_IMAGE_VERSION=${market_image_version}"
-require_literal Dockerfile.superagent "ARG BASE_IMAGE=docker.io/runzhliu/deepseek-harness:${market_image_version}"
-require_literal Dockerfile.superagent "ARG SUPERAGENT_IMAGE_VERSION=${image_version}-superagent.1"
-require_literal compose.superagent.yaml "SUPERAGENT_IMAGE_VERSION:-${image_version}-superagent.1"
-require_literal .github/workflows/publish-superagent.yml "SUPERAGENT_IMAGE_VERSION: ${image_version}-superagent.1"
-require_literal .github/workflows/ci.yml './scripts/smoke.sh deepseek-harness:ci-superagent-'
-require_literal README.md "${image_version}-superagent.1"
-require_literal README.en.md "${image_version}-superagent.1"
-require_literal Dockerfile.bwrap "ARG BASE_IMAGE=docker.io/runzhliu/deepseek-harness:${image_version}"
-require_literal Dockerfile.bwrap "ARG BWRAP_IMAGE_VERSION=${bwrap_image_version}"
-require_literal Dockerfile.bwrap 'apt-get install --yes --no-install-recommends bubblewrap'
-require_literal compose.yaml "DSH_IMAGE_VERSION:-${image_version}"
-require_literal compose.yaml 'DSH_IMAGE_REPOSITORY:-docker.io/runzhliu/deepseek-harness'
-require_literal compose.yaml 'NODE_IMAGE:-docker.io/library/node:24-trixie'
-require_literal compose.yaml 'DSH_BROWSER_USE_ENABLED: ${DSH_BROWSER_USE_ENABLED:-1}'
-require_literal compose.market.yaml "MARKET_IMAGE_VERSION:-${market_image_version}"
-require_literal compose.bwrap.yaml "BWRAP_IMAGE_VERSION:-${bwrap_image_version}"
-require_literal compose.bwrap.yaml 'seccomp=unconfined'
-require_literal compose.bwrap.yaml 'systempaths=unconfined'
-require_literal compose.lan.yaml "docker.io/library/caddy:${caddy_version}-alpine"
-require_literal compose.podman.yaml 'userns_mode: "keep-id:uid=1000,gid=1000"'
-require_literal compose.podman.yaml 'in_pod: false'
-require_literal compose.podman.yaml '${DSH_WORKSPACE:-dsh-workspace}:/workspace:Z'
-require_literal .env.example "DSH_VERSION=${dsh_version}"
-require_literal .env.example "DSH_IMAGE_VERSION=${image_version}"
-require_literal .env.example "PNPM_VERSION=${pnpm_version}"
-require_literal .env.example 'DSH_IMAGE_REPOSITORY=docker.io/runzhliu/deepseek-harness'
-require_literal .env.example 'NODE_IMAGE=docker.io/library/node:24-trixie'
-require_literal .env.lan.example "CADDY_IMAGE=docker.io/library/caddy:${caddy_version}-alpine"
-require_literal .env.lan.example "DSH_IMAGE_VERSION=${image_version}"
-require_literal charts/deepseek-harness/Chart.yaml "appVersion: \"${dsh_version}\""
-require_literal charts/deepseek-harness/Chart.yaml "image: docker.io/runzhliu/deepseek-harness:${image_version}"
-require_literal charts/deepseek-harness/values.yaml 'repository: docker.io/runzhliu/deepseek-harness'
-require_literal charts/deepseek-harness/values.yaml "tag: ${image_version}"
-require_literal scripts/smoke.sh "runzhliu/deepseek-harness:${image_version}"
-require_literal scripts/dsh-container 'NARB_DISABLE_NATIVE_CACHE=1'
-require_literal scripts/deepseek-harness-entrypoint '/usr/local/bin/dsh "$@" &'
-require_literal scripts/deepseek-harness-entrypoint 'dsh-experimental-browser-use-playwright-mcp'
-require_literal scripts/podman-smoke.sh "docker.io/runzhliu/deepseek-harness:${image_version}"
-require_literal scripts/podman-smoke.sh 'command -v podman-compose'
-require_literal scripts/podman-smoke.sh 'podman-compose 1.6.0 or newer is required'
-require_literal scripts/bwrap-smoke.sh "docker.io/runzhliu/deepseek-harness:${bwrap_image_version}"
-require_literal scripts/bwrap-smoke.sh '--security-opt seccomp=unconfined'
-require_literal scripts/bwrap-smoke.sh '--security-opt systempaths=unconfined'
-require_literal .github/workflows/ci.yml "IMAGE_VERSION=${image_version}"
-require_literal .github/workflows/ci.yml "MARKET_IMAGE_VERSION=${market_image_version}"
-require_literal .github/workflows/ci.yml "IMAGE_VERSION=${ungoogled_image_version}"
-require_literal .github/workflows/ci.yml "UNGOOGLED_CHROMIUM_VERSION=${ungoogled_chromium_version}"
-require_literal .github/workflows/ci.yml "UNGOOGLED_CHROMIUM_AMD64_SHA256=${ungoogled_amd64_sha256}"
-require_literal .github/workflows/ci.yml "UNGOOGLED_CHROMIUM_ARM64_SHA256=${ungoogled_arm64_sha256}"
-require_literal .github/workflows/ci.yml "${dsh_version} ${pnpm_version} ${market_version}"
-require_literal .github/workflows/ci.yml './scripts/podman-smoke.sh localhost/deepseek-harness:ci-amd64'
-require_literal .github/workflows/ci.yml 'podman-compose/bin/podman-compose'
-require_literal .github/workflows/ci.yml 'podman-compose==1.6.0'
-require_literal .github/workflows/ci.yml "BWRAP_IMAGE_VERSION=${bwrap_image_version}"
-require_literal .github/workflows/ci.yml './scripts/bwrap-smoke.sh deepseek-harness:ci-bwrap'
-require_literal .github/workflows/ci.yml 'bwrap: Failed to make / slave: Permission denied'
-require_literal .github/workflows/publish-ghcr.yml "default: ${image_version}"
-require_literal .github/workflows/publish-dockerhub.yml "DSH_VERSION: ${dsh_version}"
-require_literal .github/workflows/publish-dockerhub.yml "IMAGE_VERSION: ${image_version}"
-require_literal .github/workflows/publish-dockerhub.yml "MARKET_IMAGE_VERSION: ${market_image_version}"
-require_literal .github/workflows/publish-dockerhub.yml "UNGOOGLED_IMAGE_VERSION: ${ungoogled_image_version}"
-require_literal .github/workflows/publish-dockerhub.yml "BWRAP_IMAGE_VERSION: ${bwrap_image_version}"
-require_literal .github/workflows/upstream-dsh.yml "./scripts/check-upstream-dsh.sh ${dsh_version}"
-require_literal .github/workflows/capture-readme.yml "default: ${dsh_version}"
-require_literal .github/workflows/capture-readme.yml "DSH_UI_MARKET_VERSION: ${market_version}"
-require_literal plugins/dsh-browser-desktop/package.json "\"version\": \"${browser_plugin_version}\""
-require_literal plugins/dsh-browser-desktop/package.json '"@deepseek-ai/dsh-client-modules"'
-require_literal web.cordis.patch.yml "name: '@deepseek-ai/dsh-browser-use'"
-require_literal web.cordis.patch.yml "name: '@deepseek-ai/dsh-experimental-browser-use-playwright-mcp'"
-require_literal web.cordis.patch.yml "endpoint: 'http://127.0.0.1:9222'"
-require_literal README.md "runzhliu/deepseek-harness:${image_version}"
-require_literal README.md "--build-arg DSH_VERSION=${dsh_version}"
-require_literal README.md "DSH_VERSION=${dsh_version} DSH_IMAGE_VERSION=${image_version}"
-require_literal README.md "runzhliu/deepseek-harness:${market_image_version}"
-require_literal README.md "runzhliu/deepseek-harness:${ungoogled_image_version}"
-require_literal README.md "runzhliu/deepseek-harness:${bwrap_image_version}"
-require_literal README.md "ungoogled-chromium@${ungoogled_chromium_version}"
-require_literal README.md "runzhliu-dsh-browser-desktop-${browser_plugin_version}.tgz"
-require_literal README.md "caddy:${caddy_version}-alpine"
-require_literal README.en.md "runzhliu/deepseek-harness:${image_version}"
-require_literal README.en.md "--build-arg DSH_VERSION=${dsh_version}"
-require_literal README.en.md "DSH_VERSION=${dsh_version} DSH_IMAGE_VERSION=${image_version}"
-require_literal README.en.md "runzhliu/deepseek-harness:${market_image_version}"
-require_literal README.en.md "runzhliu/deepseek-harness:${ungoogled_image_version}"
-require_literal README.en.md "runzhliu/deepseek-harness:${bwrap_image_version}"
-require_literal README.en.md "ungoogled-chromium@${ungoogled_chromium_version}"
-require_literal README.en.md "runzhliu-dsh-browser-desktop-${browser_plugin_version}.tgz"
-require_literal README.en.md "caddy:${caddy_version}-alpine"
-require_literal SKILL.md "runzhliu/deepseek-harness:${image_version}"
-require_literal SKILL.md "${ungoogled_image_version}"
-require_literal SKILL.md "${bwrap_image_version}"
-require_literal SKILL.md "caddy:${caddy_version}-alpine"
-require_literal README.md 'compose.podman.yaml'
-require_literal README.en.md 'compose.podman.yaml'
-require_literal SKILL.md 'compose.podman.yaml'
-require_literal README.md 'compose.bwrap.yaml'
-require_literal README.en.md 'compose.bwrap.yaml'
-require_literal SKILL.md 'compose.bwrap.yaml'
+require_json market/package.json dependencies.dshmarket "${market_version}"
+require_json market/package-lock.json 'packages.node_modules/dshmarket.version' "${market_version}"
+require_json market/plugin-allowlist.lock.json 0.name dshmarket
+require_json market/plugin-allowlist.lock.json 0.version "${market_version}"
 
-printf 'versions are consistent: image=%s dsh=%s pnpm=%s market=%s browser-plugin=%s ungoogled-chromium=%s bwrap=%s caddy=%s\n' \
-  "${image_version}" "${dsh_version}" "${pnpm_version}" "${market_version}" "${browser_plugin_version}" "${ungoogled_chromium_version}" "${bwrap_image_version}" "${caddy_version}"
+# Super Agent image
+require_literal Dockerfile.superagent "ARG NODE_IMAGE=${node_image}"
+require_literal Dockerfile.superagent "ARG BASE_IMAGE=${repository}@sha256:"
+require_literal Dockerfile.superagent "ARG SUPERAGENT_IMAGE_VERSION=${superagent_image_version}"
+
+# Compose
+require_literal compose.yaml "DSH_VERSION:-${dsh_version}"
+require_literal compose.yaml "DSH_IMAGE_VERSION:-${image_version}"
+require_literal compose.yaml "PNPM_VERSION:-${pnpm_version}"
+require_literal compose.yaml "NODE_IMAGE:-${node_image}"
+require_literal compose.yaml 'DSH_BROWSER_USE_ENABLED: ${DSH_BROWSER_USE_ENABLED:-1}'
+require_literal compose.market.yaml "DSH_MARKET_VERSION:-${market_version}"
+require_literal compose.market.yaml "MARKET_IMAGE_VERSION:-${market_image_version}"
+require_literal compose.market.yaml "NODE_IMAGE:-${node_image}"
+require_literal compose.superagent.yaml "SUPERAGENT_IMAGE_VERSION:-${superagent_image_version}"
+
+# Workflows
+require_literal .github/workflows/release.yml "IMAGE_VERSION: ${image_version}"
+require_literal .github/workflows/release.yml "IMAGE_REPOSITORY: ${repository}"
+require_literal .github/workflows/release.yml "NODE_IMAGE: ${node_image}"
+require_literal .github/workflows/ci.yml "NODE_IMAGE: ${node_image}"
+
+# Makefile defaults
+require_literal Makefile "DSH_VERSION ?= ${dsh_version}"
+require_literal Makefile "IMAGE_VERSION ?= ${image_version}"
+require_literal Makefile "NODE_IMAGE ?= ${node_image}"
+
+if (( failures > 0 )); then
+  echo "version consistency check: ${failures} failure(s)" >&2
+  exit 1
+fi
+echo "version consistency check passed: dsh ${dsh_version}, image ${image_version}, pnpm ${pnpm_version}, dshmarket ${market_version}"

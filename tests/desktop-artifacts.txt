@@ -1,0 +1,23 @@
+# Remote desktop artifacts that must not exist in any hardened image.
+# Read by scripts/assert-no-desktop.sh at image build time
+# and by scripts/smoke.sh in CI. This data file is an explicit exclusion of
+# tests/removal-check.sh because it has to name what was removed.
+#
+# kind   value
+bin      x11vnc
+bin      websockify
+bin      Xvfb
+bin      openbox
+bin      xterm
+bin      lxterm
+bin      wish
+path     /usr/share/novnc
+path     /opt/deepseek-harness/plugins/dsh-browser-desktop
+env      DISPLAY
+route    /browser-desktop/state
+route    /browser-desktop/open
+config   browser-desktop
+config   6080
+# listening ports in /proc/net/tcp hex: 6080 (noVNC) and 5900 (VNC)
+tcp      17C0
+tcp      170C

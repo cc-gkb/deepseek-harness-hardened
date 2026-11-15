@@ -1,32 +1,35 @@
+# Default images are referenced by digest. Replace the placeholder digest with
+# the one published in the GitHub Release notes (or set DSH_IMAGE), and verify
+# it first; see README "Verify the image".
 services:
   deepseek-harness:
     build:
       context: .
       args:
         DSH_VERSION: ${DSH_VERSION:-0.2.2-rc.3}
-        IMAGE_VERSION: ${DSH_IMAGE_VERSION:-0.2.2-rc.3-r1}
-        NODE_IMAGE: ${NODE_IMAGE:-docker.io/library/node:24-trixie}
+        IMAGE_VERSION: ${DSH_IMAGE_VERSION:-0.2.2-rc.3-h1}
+        NODE_IMAGE: ${NODE_IMAGE:-docker.io/library/node:24-trixie@sha256:6e5d4c38403930b420404f190be8563396dca2bd156a6cb4722707b0efcf6fc1}
         PNPM_VERSION: ${PNPM_VERSION:-10.15.1}
-    image: ${DSH_IMAGE_REPOSITORY:-docker.io/runzhliu/deepseek-harness}:${DSH_IMAGE_VERSION:-0.2.2-rc.3-r1}
+    image: ${DSH_IMAGE:-ghcr.io/cc-gkb/deepseek-harness-hardened@sha256:0000000000000000000000000000000000000000000000000000000000000000}
     ports:
       - "127.0.0.1:${DSH_PORT:-3080}:3080"
-      - "127.0.0.1:${DSH_DESKTOP_PORT:-6080}:6080"
     environment:
       DSH_TELEMETRY_DISABLED: "1"
-      DSH_DESKTOP_ENABLED: "1"
+      DSH_BROWSER_ENABLED: ${DSH_BROWSER_ENABLED:-1}
       DSH_BROWSER_USE_ENABLED: ${DSH_BROWSER_USE_ENABLED:-1}
       DSH_WEB_RELAY_INTERFACE: ${DSH_WEB_RELAY_INTERFACE:-}
-      DSH_DESKTOP_PUBLIC_PORT: ${DSH_DESKTOP_PORT:-6080}
       HOME: /workspace
     volumes:
       - dsh-home:/home/node/.dsh
       - ${DSH_WORKSPACE:-dsh-workspace}:/workspace
+    # Read-only root filesystem: only the two volumes above and /tmp are
+    # writable, so nothing in the container (including Agent tools) can
+    # change the installed code, the root-owned privacy configuration or the
+    # entrypoint. /tmp is a size-limited tmpfs without exec.
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=512m
-    # Chromium uses /dev/shm for renderer processes. This mirrors the useful
-    # runtime setting from docker-antigravity without adopting its amd64-only
-    # desktop base image.
+    # Headless Chromium uses /dev/shm for renderer processes.
     shm_size: "1gb"
     cap_drop:
       - ALL
@@ -39,7 +42,7 @@ services:
         - CMD
         - node
         - -e
-        - "Promise.all([fetch('http://127.0.0.1:3080/'), fetch('http://127.0.0.1:6080/vnc.html'), fetch('http://127.0.0.1:9222/json/version')]).then(([web, desktop, cdp]) => { if (web.status !== 401 || !desktop.ok || !cdp.ok) process.exit(1) }).catch(() => process.exit(1))"
+        - "Promise.all([fetch('http://127.0.0.1:3080/'), process.env.DSH_BROWSER_ENABLED === '0' ? null : fetch('http://127.0.0.1:9222/json/version')]).then(([web, cdp]) => { if (web.status !== 401 || (cdp !== null && !cdp.ok)) process.exit(1) }).catch(() => process.exit(1))"
       interval: 15s
       timeout: 3s
       start_period: 20s

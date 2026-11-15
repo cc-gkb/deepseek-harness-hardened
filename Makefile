@@ -1,124 +1,53 @@
-IMAGE ?= docker.io/runzhliu/deepseek-harness
-GHCR_IMAGE ?= ghcr.io/runzhliu/deepseek-harness
+# Local helpers for deepseek-harness-hardened. Image builds need Docker with
+# buildx; the `check` target runs only offline checks and needs Node.js 24,
+# ripgrep, sh and bash.
+IMAGE ?= ghcr.io/cc-gkb/deepseek-harness-hardened
 DSH_VERSION ?= 0.2.2-rc.3
-IMAGE_VERSION ?= $(DSH_VERSION)-r1
-NODE_IMAGE ?= docker.io/library/node:24-trixie
+IMAGE_VERSION ?= 0.2.2-rc.3-h1
+NODE_IMAGE ?= docker.io/library/node:24-trixie@sha256:6e5d4c38403930b420404f190be8563396dca2bd156a6cb4722707b0efcf6fc1
 PNPM_VERSION ?= 10.15.1
 DSH_MARKET_VERSION ?= 1.66.9
-MARKET_IMAGE_VERSION ?= $(IMAGE_VERSION)-market.1
-SUPERAGENT_IMAGE_VERSION ?= $(IMAGE_VERSION)-superagent.1
+MARKET_IMAGE_VERSION ?= $(IMAGE_VERSION)-market
+SUPERAGENT_IMAGE_VERSION ?= $(IMAGE_VERSION)-superagent
+# Base images of the variants: local tags by default; never the placeholder.
+MARKET_BASE_IMAGE ?= $(IMAGE):$(IMAGE_VERSION)
+SUPERAGENT_BASE_IMAGE ?= $(IMAGE):$(MARKET_IMAGE_VERSION)
 SUPERAGENT_REVISION ?= 6337fc823ce20251c8de8085948165c81aaa701e
-BROWSER_PLUGIN_VERSION ?= 0.1.6
-BWRAP_IMAGE_VERSION ?= $(IMAGE_VERSION)-bwrap.1
-UNGOOGLED_CHROMIUM_VERSION ?= 152.0.7977.82-1
-UNGOOGLED_CHROMIUM_AMD64_SHA256 ?= 2c6e464e030f87145e42553c5aa539f6e62163ce677d3eace3c51b4fcbd5e347
-UNGOOGLED_CHROMIUM_ARM64_SHA256 ?= 1909f42dcc3661bc213f2cf3b5232a9d3c850913b36efa7267ed6499f6cbf87d
-UNGOOGLED_IMAGE_VERSION ?= $(IMAGE_VERSION)-ungoogled.1
-CADDY_VERSION ?= 2.11.4
-CADDY_IMAGE ?= docker.io/library/caddy:$(CADDY_VERSION)-alpine
-PODMAN ?= podman
-PODMAN_COMPOSE ?= podman-compose
-LAN_ENV_FILE ?= .env.lan
 PLATFORMS ?= linux/amd64,linux/arm64
 
-.PHONY: help build multiarch-build push pull ghcr-pull bwrap-build bwrap-push bwrap-pull bwrap-smoke bwrap-inspect ungoogled-build ungoogled-multiarch-build ungoogled-push ungoogled-pull ungoogled-smoke ungoogled-inspect market-build market-push market-pull up down logs lan-up lan-down lan-logs lan-smoke podman-up podman-down podman-logs podman-smoke compose-check helm-check plugin-check dockerhub-check version-check verify upstream-check smoke market-smoke inspect ghcr-inspect market-inspect
+.PHONY: help build market-build superagent-build multiarch-build up down logs superagent-up superagent-down \
+	compose-check syntax-check plugin-check version-check removal-check telemetry-check allowlist-check \
+	allowlist-check-online workflow-check file-check placeholder-check check smoke market-smoke superagent-smoke
 
 help:
-	@echo "superagent-build Build the optional Super Agent prototype image (includes market)"
-	@echo "superagent-smoke Verify setup defaults, authentication and persistence"
-	@echo "superagent-up    Start its dedicated Compose project and volumes"
-	@echo "build            Build the local platform image"
-	@echo "multiarch-build  Build both release platforms without pushing"
-	@echo "push             Build and push the versioned multi-platform image (or dispatch publish-dockerhub.yml)"
-	@echo "pull             Pull the published image"
-	@echo "ghcr-pull        Pull the GHCR mirror of the published image"
-	@echo "bwrap-build      Build the opt-in bubblewrap sandbox variant"
-	@echo "bwrap-push       Build and push its versioned multi-platform image"
-	@echo "bwrap-smoke      Verify workspace writes and denial outside it"
-	@echo "ungoogled-build  Build the privacy-focused Chromium variant"
-	@echo "ungoogled-push   Build and push its versioned multi-platform image"
-	@echo "ungoogled-smoke  Test Harness/noVNC and reject GCM port 5228 activity"
-	@echo "market-build     Build the optional community-market image"
-	@echo "market-push      Build and push its versioned multi-platform image"
-	@echo "up/down/logs     Manage the Compose service"
-	@echo "lan-up/down/logs Manage the opt-in HTTPS LAN gateway (LAN_ENV_FILE=.env.lan)"
-	@echo "lan-smoke        Test the authenticated TLS LAN gateway end to end"
-	@echo "podman-up/down   Manage the rootless Podman Compose deployment"
-	@echo "podman-smoke     Test bind ownership, Web health, and loopback ports under rootless Podman"
-	@echo "verify           Validate Compose and Helm rendering"
-	@echo "plugin-check     Validate and dry-pack the browser plugin"
-	@echo "dockerhub-check  Render and validate the Docker Hub overview"
-	@echo "version-check    Verify pinned versions across build and deployment files"
-	@echo "upstream-check   Compare the pinned DSH version with GitHub and npm"
-	@echo "smoke            Exercise CLI, config, PTY, and Web startup"
-	@echo "inspect          Inspect the remote multi-platform manifest"
+	@echo "build              Build the default image locally"
+	@echo "market-build       Build the market image on top of the local default image"
+	@echo "superagent-build   Build the Super Agent image on top of the local market image"
+	@echo "multiarch-build    Build the default image for both platforms without pushing"
+	@echo "up/down/logs       Manage the Compose service"
+	@echo "superagent-up/down Manage the Super Agent Compose project"
+	@echo "check              Offline checks: syntax, unit tests, removal, ports/images/hosts, telemetry-off, allowlist, versions, workflows, file modes"
+	@echo "allowlist-check-online  Compare the market allowlist with registry.npmjs.org"
+	@echo "compose-check      Validate the Compose files (needs Docker Compose)"
+	@echo "smoke / market-smoke / superagent-smoke  Container smoke tests (need Docker)"
+	@echo "Publishing happens only in .github/workflows/release.yml (tag-triggered)."
 
 build:
-	docker build --pull --build-arg DSH_VERSION=$(DSH_VERSION) --build-arg IMAGE_VERSION=$(IMAGE_VERSION) --build-arg IMAGE_REVISION=$$(git describe --always --dirty) --build-arg NODE_IMAGE=$(NODE_IMAGE) --build-arg PNPM_VERSION=$(PNPM_VERSION) --tag $(IMAGE):$(IMAGE_VERSION) .
-
-multiarch-build:
-	docker buildx build --platform $(PLATFORMS) --build-arg DSH_VERSION=$(DSH_VERSION) --build-arg IMAGE_VERSION=$(IMAGE_VERSION) --build-arg IMAGE_REVISION=$$(git describe --always --dirty) --build-arg NODE_IMAGE=$(NODE_IMAGE) --build-arg PNPM_VERSION=$(PNPM_VERSION) --tag $(IMAGE):$(IMAGE_VERSION) .
-
-push:
-	@if docker buildx imagetools inspect $(IMAGE):$(IMAGE_VERSION) >/dev/null 2>&1; then echo "refusing to overwrite existing image tag: $(IMAGE):$(IMAGE_VERSION)" >&2; exit 1; fi
-	docker buildx build --platform $(PLATFORMS) --build-arg DSH_VERSION=$(DSH_VERSION) --build-arg IMAGE_VERSION=$(IMAGE_VERSION) --build-arg IMAGE_REVISION=$$(git describe --always --dirty) --build-arg NODE_IMAGE=$(NODE_IMAGE) --build-arg PNPM_VERSION=$(PNPM_VERSION) --tag $(IMAGE):$(IMAGE_VERSION) --push .
-
-pull:
-	docker pull $(IMAGE):$(IMAGE_VERSION)
-
-ghcr-pull:
-	docker pull $(GHCR_IMAGE):$(IMAGE_VERSION)
-
-bwrap-build:
-	docker build --pull --file Dockerfile.bwrap --build-arg BASE_IMAGE=$(IMAGE):$(IMAGE_VERSION) --build-arg BWRAP_IMAGE_VERSION=$(BWRAP_IMAGE_VERSION) --tag $(IMAGE):$(BWRAP_IMAGE_VERSION) .
-
-bwrap-push:
-	@if docker buildx imagetools inspect $(IMAGE):$(BWRAP_IMAGE_VERSION) >/dev/null 2>&1; then echo "refusing to overwrite existing image tag: $(IMAGE):$(BWRAP_IMAGE_VERSION)" >&2; exit 1; fi
-	docker buildx build --platform $(PLATFORMS) --file Dockerfile.bwrap --build-arg BASE_IMAGE=$(IMAGE):$(IMAGE_VERSION) --build-arg BWRAP_IMAGE_VERSION=$(BWRAP_IMAGE_VERSION) --tag $(IMAGE):$(BWRAP_IMAGE_VERSION) --push .
-
-bwrap-pull:
-	docker pull $(IMAGE):$(BWRAP_IMAGE_VERSION)
-
-ungoogled-build:
-	docker build --pull --build-arg DSH_VERSION=$(DSH_VERSION) --build-arg IMAGE_VERSION=$(UNGOOGLED_IMAGE_VERSION) --build-arg IMAGE_REVISION=$$(git describe --always --dirty) --build-arg NODE_IMAGE=$(NODE_IMAGE) --build-arg PNPM_VERSION=$(PNPM_VERSION) --build-arg CHROMIUM_FLAVOR=ungoogled --build-arg UNGOOGLED_CHROMIUM_VERSION=$(UNGOOGLED_CHROMIUM_VERSION) --build-arg UNGOOGLED_CHROMIUM_AMD64_SHA256=$(UNGOOGLED_CHROMIUM_AMD64_SHA256) --build-arg UNGOOGLED_CHROMIUM_ARM64_SHA256=$(UNGOOGLED_CHROMIUM_ARM64_SHA256) --tag $(IMAGE):$(UNGOOGLED_IMAGE_VERSION) .
-
-ungoogled-multiarch-build:
-	docker buildx build --platform $(PLATFORMS) --build-arg DSH_VERSION=$(DSH_VERSION) --build-arg IMAGE_VERSION=$(UNGOOGLED_IMAGE_VERSION) --build-arg IMAGE_REVISION=$$(git describe --always --dirty) --build-arg NODE_IMAGE=$(NODE_IMAGE) --build-arg PNPM_VERSION=$(PNPM_VERSION) --build-arg CHROMIUM_FLAVOR=ungoogled --build-arg UNGOOGLED_CHROMIUM_VERSION=$(UNGOOGLED_CHROMIUM_VERSION) --build-arg UNGOOGLED_CHROMIUM_AMD64_SHA256=$(UNGOOGLED_CHROMIUM_AMD64_SHA256) --build-arg UNGOOGLED_CHROMIUM_ARM64_SHA256=$(UNGOOGLED_CHROMIUM_ARM64_SHA256) --tag $(IMAGE):$(UNGOOGLED_IMAGE_VERSION) .
-
-ungoogled-push:
-	@if docker buildx imagetools inspect $(IMAGE):$(UNGOOGLED_IMAGE_VERSION) >/dev/null 2>&1; then echo "refusing to overwrite existing image tag: $(IMAGE):$(UNGOOGLED_IMAGE_VERSION)" >&2; exit 1; fi
-	docker buildx build --platform $(PLATFORMS) --build-arg DSH_VERSION=$(DSH_VERSION) --build-arg IMAGE_VERSION=$(UNGOOGLED_IMAGE_VERSION) --build-arg IMAGE_REVISION=$$(git describe --always --dirty) --build-arg NODE_IMAGE=$(NODE_IMAGE) --build-arg PNPM_VERSION=$(PNPM_VERSION) --build-arg CHROMIUM_FLAVOR=ungoogled --build-arg UNGOOGLED_CHROMIUM_VERSION=$(UNGOOGLED_CHROMIUM_VERSION) --build-arg UNGOOGLED_CHROMIUM_AMD64_SHA256=$(UNGOOGLED_CHROMIUM_AMD64_SHA256) --build-arg UNGOOGLED_CHROMIUM_ARM64_SHA256=$(UNGOOGLED_CHROMIUM_ARM64_SHA256) --tag $(IMAGE):$(UNGOOGLED_IMAGE_VERSION) --push .
-
-ungoogled-pull:
-	docker pull $(IMAGE):$(UNGOOGLED_IMAGE_VERSION)
+	docker build --pull --build-arg NODE_IMAGE=$(NODE_IMAGE) --build-arg DSH_VERSION=$(DSH_VERSION) --build-arg PNPM_VERSION=$(PNPM_VERSION) --build-arg IMAGE_VERSION=$(IMAGE_VERSION) --build-arg IMAGE_REVISION=$$(git rev-parse HEAD) --tag $(IMAGE):$(IMAGE_VERSION) .
 
 market-build:
-	docker build --pull --file Dockerfile.market --build-arg BASE_IMAGE=$(IMAGE):$(IMAGE_VERSION) --build-arg NODE_IMAGE=$(NODE_IMAGE) --build-arg DSH_MARKET_VERSION=$(DSH_MARKET_VERSION) --build-arg MARKET_IMAGE_VERSION=$(MARKET_IMAGE_VERSION) --tag $(IMAGE):$(MARKET_IMAGE_VERSION) .
+	sh scripts/require-real-digest.sh $(MARKET_BASE_IMAGE)
+	docker build --file Dockerfile.market --build-arg BASE_IMAGE=$(MARKET_BASE_IMAGE) --build-arg NODE_IMAGE=$(NODE_IMAGE) --build-arg DSH_MARKET_VERSION=$(DSH_MARKET_VERSION) --build-arg MARKET_IMAGE_VERSION=$(MARKET_IMAGE_VERSION) --tag $(IMAGE):$(MARKET_IMAGE_VERSION) .
 
-market-push:
-	@if docker buildx imagetools inspect $(IMAGE):$(MARKET_IMAGE_VERSION) >/dev/null 2>&1; then echo "refusing to overwrite existing image tag: $(IMAGE):$(MARKET_IMAGE_VERSION)" >&2; exit 1; fi
-	docker buildx build --platform $(PLATFORMS) --file Dockerfile.market --build-arg BASE_IMAGE=$(IMAGE):$(IMAGE_VERSION) --build-arg NODE_IMAGE=$(NODE_IMAGE) --build-arg DSH_MARKET_VERSION=$(DSH_MARKET_VERSION) --build-arg MARKET_IMAGE_VERSION=$(MARKET_IMAGE_VERSION) --tag $(IMAGE):$(MARKET_IMAGE_VERSION) --push .
-
-market-pull:
-	docker pull $(IMAGE):$(MARKET_IMAGE_VERSION)
-
-.PHONY: superagent-build superagent-smoke superagent-pull superagent-up superagent-down
 superagent-build:
-	docker build --file Dockerfile.superagent --build-arg BASE_IMAGE=$(IMAGE):$(MARKET_IMAGE_VERSION) --build-arg SUPERAGENT_IMAGE_VERSION=$(SUPERAGENT_IMAGE_VERSION) --build-arg SUPERAGENT_REVISION=$(SUPERAGENT_REVISION) --build-arg IMAGE_REVISION=$$(git describe --always --dirty) --tag $(IMAGE):$(SUPERAGENT_IMAGE_VERSION) .
+	sh scripts/require-real-digest.sh $(SUPERAGENT_BASE_IMAGE)
+	docker build --file Dockerfile.superagent --build-arg BASE_IMAGE=$(SUPERAGENT_BASE_IMAGE) --build-arg NODE_IMAGE=$(NODE_IMAGE) --build-arg SUPERAGENT_IMAGE_VERSION=$(SUPERAGENT_IMAGE_VERSION) --build-arg SUPERAGENT_REVISION=$(SUPERAGENT_REVISION) --build-arg IMAGE_REVISION=$$(git rev-parse HEAD) --tag $(IMAGE):$(SUPERAGENT_IMAGE_VERSION) .
 
-superagent-smoke:
-	node scripts/superagent-smoke.cjs $(IMAGE):$(SUPERAGENT_IMAGE_VERSION)
-
-superagent-pull:
-	docker compose -p dsh-superagent -f compose.yaml -f compose.superagent.yaml pull
-
-superagent-up:
-	docker compose -p dsh-superagent -f compose.yaml -f compose.superagent.yaml up -d --no-build
-
-superagent-down:
-	docker compose -p dsh-superagent -f compose.yaml -f compose.superagent.yaml down
+multiarch-build:
+	docker buildx build --platform $(PLATFORMS) --build-arg NODE_IMAGE=$(NODE_IMAGE) --build-arg DSH_VERSION=$(DSH_VERSION) --build-arg PNPM_VERSION=$(PNPM_VERSION) --build-arg IMAGE_VERSION=$(IMAGE_VERSION) --build-arg IMAGE_REVISION=$$(git rev-parse HEAD) .
 
 up:
+	sh scripts/require-real-digest.sh $$(docker compose config --images)
 	docker compose up --detach --no-build
 
 down:
@@ -127,109 +56,61 @@ down:
 logs:
 	docker compose logs --follow deepseek-harness
 
-lan-up:
-	docker compose --env-file $(LAN_ENV_FILE) -f compose.yaml -f compose.lan.yaml pull
-	docker compose --env-file $(LAN_ENV_FILE) -f compose.yaml -f compose.lan.yaml up --detach --no-build
+superagent-up:
+	sh scripts/require-real-digest.sh $$(docker compose -p dsh-superagent -f compose.yaml -f compose.superagent.yaml config --images)
+	docker compose -p dsh-superagent -f compose.yaml -f compose.superagent.yaml up -d --no-build
 
-lan-down:
-	docker compose --env-file $(LAN_ENV_FILE) -f compose.yaml -f compose.lan.yaml down
-
-lan-logs:
-	docker compose --env-file $(LAN_ENV_FILE) -f compose.yaml -f compose.lan.yaml logs --follow deepseek-harness lan-gateway
+superagent-down:
+	docker compose -p dsh-superagent -f compose.yaml -f compose.superagent.yaml down
 
 compose-check:
-	docker compose -p dsh-superagent -f compose.yaml -f compose.superagent.yaml config --quiet
 	docker compose config --quiet
 	docker compose -f compose.yaml -f compose.market.yaml config --quiet
-	docker compose -f compose.yaml -f compose.bwrap.yaml config --quiet
-	docker compose -f compose.yaml -f compose.podman.yaml config --quiet
-	DSH_LAN_BIND_ADDRESS=127.0.0.1 DSH_LAN_HOST=dsh-lan.test DSH_LAN_USERNAME=smoke DSH_LAN_PASSWORD_HASH=not-used CADDY_IMAGE=$(CADDY_IMAGE) docker compose -f compose.yaml -f compose.lan.yaml config --quiet
-	DSH_LAN_BIND_ADDRESS=127.0.0.1 DSH_LAN_HOST=dsh-lan.test DSH_LAN_USERNAME=smoke DSH_LAN_PASSWORD_HASH=not-used CADDY_IMAGE=$(CADDY_IMAGE) docker compose -f compose.yaml -f compose.market.yaml -f compose.lan.yaml config --quiet
+	docker compose -p dsh-superagent -f compose.yaml -f compose.superagent.yaml config --quiet
 
-helm-check:
-	helm lint --strict charts/deepseek-harness
-	helm template deepseek-harness charts/deepseek-harness >/dev/null
-	helm template deepseek-harness charts/deepseek-harness --set persistence.enabled=false --set credentials.existingSecret=dsh-provider-credentials --set workspace.existingClaim=dsh-workspace >/dev/null
+syntax-check:
+	@for file in scripts/deepseek-harness-entrypoint scripts/deepseek-harness-market-entrypoint scripts/deepseek-harness-superagent-entrypoint scripts/dsh-container scripts/chromium-docker scripts/check-no-mirror-hosts scripts/assert-no-desktop.sh scripts/ci/node-modules-manifest.sh scripts/require-real-digest.sh tests/placeholder-check.sh tests/removal-check.sh tests/telemetry-off-check.sh tests/allowlist-check.sh; do sh -n "$$file" || exit 1; done
+	@for file in scripts/smoke.sh scripts/check-version-consistency.sh scripts/ci/egress-capture.sh; do bash -n "$$file" || exit 1; done
+	@for file in scripts/dsh-web-relay.cjs scripts/superagent-init.cjs scripts/superagent-smoke.cjs scripts/dsh-market-repair-store scripts/dsh-pnpm-allowlist-guard scripts/check-plugin-allowlist.mjs image/patches/dsh-plugin-manager-no-remote-detail.mjs image/patches/dshmarket-hardening.mjs image/patches/dshmarket/regions.js image/patches/dshmarket/region-probe.js tests/telemetry-off-check.mjs tests/lib/config-rows.mjs tests/lib/dockerfile.mjs tests/lib/yaml.mjs tests/exposure-check.mjs tests/market-routes-auth.test.mjs tests/pnpm-guard.test.cjs tests/workflow-check.mjs tests/repo-files-check.mjs tests/session-cookie.test.mjs; do node --check "$$file" || exit 1; done
+	@echo "syntax check passed"
 
 plugin-check:
 	node --test plugins/dsh-alertmanager/incident.test.js
-	@for file in plugins/dsh-alertmanager/*.js; do node --check "$$file"; done
+	@for file in plugins/dsh-alertmanager/*.js; do node --check "$$file" || exit 1; done
 	node --check plugins/dsh-alertmanager/integration/install-panel.cjs
-	node --check scripts/superagent-init.cjs
-	node --check scripts/superagent-smoke.cjs
-	sh -n scripts/deepseek-harness-superagent-entrypoint
-	node --check scripts/dsh-web-relay.cjs
 	node --test scripts/dsh-web-relay.test.cjs
-	node --check plugins/dsh-browser-desktop/index.js
-	node --check plugins/dsh-browser-desktop/client.js
-	node --check scripts/dsh-market-repair-store
-	sh -n scripts/deepseek-harness-entrypoint
-	sh -n scripts/dsh-container
-	sh -n scripts/deepseek-harness-market-entrypoint
-	bash -n scripts/check-upstream-dsh.sh
-	bash -n scripts/check-version-consistency.sh
-	bash -n scripts/bwrap-smoke.sh
-	bash -n scripts/lan-smoke.sh
-	bash -n scripts/podman-smoke.sh
-	bash -n scripts/smoke.sh
-	npm --cache "$${TMPDIR:-/tmp}/dsh-browser-plugin-npm-cache" pack --dry-run --json ./plugins/dsh-browser-desktop >/dev/null
-
-dockerhub-check:
-	bash -n scripts/render-dockerhub-readme.sh
-	bash scripts/render-dockerhub-readme.sh README.md /dev/null
 
 version-check:
-	./scripts/check-version-consistency.sh $(DSH_VERSION) $(IMAGE_VERSION) $(PNPM_VERSION) $(DSH_MARKET_VERSION) $(MARKET_IMAGE_VERSION) $(BROWSER_PLUGIN_VERSION) $(UNGOOGLED_CHROMIUM_VERSION) $(UNGOOGLED_IMAGE_VERSION) $(UNGOOGLED_CHROMIUM_AMD64_SHA256) $(UNGOOGLED_CHROMIUM_ARM64_SHA256) $(BWRAP_IMAGE_VERSION) $(CADDY_VERSION)
+	bash scripts/check-version-consistency.sh $(DSH_VERSION) $(IMAGE_VERSION) $(PNPM_VERSION) $(DSH_MARKET_VERSION) $(NODE_IMAGE)
 
-.PHONY: ui-check
+removal-check:
+	sh tests/removal-check.sh
 
-ui-check:
-	node --check scripts/capture-readme.cjs
+telemetry-check:
+	sh tests/telemetry-off-check.sh
 
-verify: compose-check helm-check plugin-check dockerhub-check version-check ui-check
+allowlist-check:
+	sh tests/allowlist-check.sh
 
-upstream-check:
-	./scripts/check-upstream-dsh.sh $(DSH_VERSION)
+allowlist-check-online:
+	node scripts/check-plugin-allowlist.mjs --online
+
+workflow-check:
+	node tests/workflow-check.mjs
+
+file-check:
+	node tests/repo-files-check.mjs
+
+placeholder-check:
+	sh tests/placeholder-check.sh
+
+check: file-check syntax-check plugin-check version-check removal-check telemetry-check allowlist-check workflow-check placeholder-check
 
 smoke:
-	./scripts/smoke.sh $(IMAGE):$(IMAGE_VERSION) $(DSH_VERSION) $(PNPM_VERSION)
-
-lan-smoke:
-	CADDY_IMAGE=$(CADDY_IMAGE) ./scripts/lan-smoke.sh $(IMAGE) $(IMAGE_VERSION)
-
-podman-up:
-	$(PODMAN_COMPOSE) -f compose.yaml -f compose.podman.yaml pull
-	$(PODMAN_COMPOSE) -f compose.yaml -f compose.podman.yaml up --detach --no-build
-
-podman-down:
-	$(PODMAN_COMPOSE) -f compose.yaml -f compose.podman.yaml down
-
-podman-logs:
-	$(PODMAN_COMPOSE) -f compose.yaml -f compose.podman.yaml logs --follow deepseek-harness
-
-podman-smoke:
-	./scripts/podman-smoke.sh $(IMAGE):$(IMAGE_VERSION) $(DSH_VERSION)
-
-bwrap-smoke:
-	./scripts/bwrap-smoke.sh $(IMAGE):$(BWRAP_IMAGE_VERSION)
-
-ungoogled-smoke:
-	./scripts/smoke.sh $(IMAGE):$(UNGOOGLED_IMAGE_VERSION) $(DSH_VERSION) $(PNPM_VERSION) "" ungoogled $(UNGOOGLED_CHROMIUM_VERSION)
+	bash scripts/smoke.sh $(IMAGE):$(IMAGE_VERSION) $(DSH_VERSION) $(PNPM_VERSION)
 
 market-smoke:
-	./scripts/smoke.sh $(IMAGE):$(MARKET_IMAGE_VERSION) $(DSH_VERSION) $(PNPM_VERSION) $(DSH_MARKET_VERSION)
+	bash scripts/smoke.sh $(IMAGE):$(MARKET_IMAGE_VERSION) $(DSH_VERSION) $(PNPM_VERSION) $(DSH_MARKET_VERSION)
 
-inspect:
-	docker buildx imagetools inspect $(IMAGE):$(IMAGE_VERSION)
-
-ghcr-inspect:
-	docker buildx imagetools inspect $(GHCR_IMAGE):$(IMAGE_VERSION)
-
-market-inspect:
-	docker buildx imagetools inspect $(IMAGE):$(MARKET_IMAGE_VERSION)
-
-ungoogled-inspect:
-	docker buildx imagetools inspect $(IMAGE):$(UNGOOGLED_IMAGE_VERSION)
-
-bwrap-inspect:
-	docker buildx imagetools inspect $(IMAGE):$(BWRAP_IMAGE_VERSION)
+superagent-smoke:
+	node scripts/superagent-smoke.cjs $(IMAGE):$(SUPERAGENT_IMAGE_VERSION)

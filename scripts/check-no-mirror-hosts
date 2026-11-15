@@ -1,0 +1,30 @@
+#!/bin/sh
+# Fail if a third-party npm, GitHub or Hugging Face mirror or proxy host
+# appears in the given directories (run at image build time on the
+# installed, patched dshmarket tree).
+# This file is an explicit exclusion of tests/removal-check.sh because it
+# must name the hosts it looks for.
+#
+# One line is allowed by exact content: dshmarket's source classifier lists
+# the npmmirror registry hosts so that their tarball URLs are not mistaken
+# for git repositories. It sends nothing anywhere.
+set -eu
+if [ "$#" -eq 0 ]; then
+  echo "usage: check-no-mirror-hosts DIR..." >&2
+  exit 2
+fi
+pattern='npmmirror\.com|hf-mirror\.com|mirrors\.cloud\.tencent\.com|mirrors\.tencent\.com|tencentyun\.com|gh-proxy\.com|ghfast\.top|ghproxy\.[a-z]+|cdn\.jsdelivr\.net|fastly\.jsdelivr\.net|unpkg\.com|taobao\.org|huaweicloud\.com|kkgithub\.com|fastgit\.org|gitclone\.com|ghps\.cc|gitmirror\.com|bgithub\.xyz|ustc\.edu\.cn|tuna\.tsinghua\.edu\.cn|aliyun\.com'
+allowed="./lib/sources.js:    if (host === 'registry.npmmirror.com' || host === 'cdn.npmmirror.com')"
+status=0
+for dir in "$@"; do
+  hits="$(cd "${dir}" && grep -R -I -i -E -- "${pattern}" . | grep -v -x -F -- "${allowed}" || true)"
+  if [ -n "${hits}" ]; then
+    printf '%s\n' "${hits}" | sed "s|^\./|${dir}/|"
+    status=1
+  fi
+done
+if [ "${status}" -ne 0 ]; then
+  echo "third-party mirror or proxy host found (see above)" >&2
+  exit 1
+fi
+echo "no mirror or proxy hosts in: $*"

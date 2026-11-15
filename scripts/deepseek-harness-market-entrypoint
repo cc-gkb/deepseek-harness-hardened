@@ -9,6 +9,20 @@ case "${profile}" in
     ;;
 esac
 
+# Official npm registry only, and the catalog and
+# update notes baked into the image. DSH_MARKET_ONLINE_CATALOG=1 opts back in
+# to the hourly third-party catalog fetch (see SECURITY.md). The patched
+# market ignores mirror and proxy variables; they are cleared anyway.
+unset DSHM_NPM_MIRROR DSHM_GITHUB_PROXY
+export npm_config_registry=https://registry.npmjs.org/
+export npm_config_strict_ssl=true
+if [ "${DSH_MARKET_ONLINE_CATALOG:-0}" = "1" ]; then
+  unset DSHM_REGISTRY_URL DSHM_UPDATES_ORIGIN
+else
+  export DSHM_REGISTRY_URL=file:///opt/deepseek-harness/market/catalog.json
+  export DSHM_UPDATES_ORIGIN=file:///opt/deepseek-harness/market/updates.json
+fi
+
 profile_root="${DSH_HOME}/profiles/${profile}"
 profile_patch="${profile_root}/cordis.patch.yml"
 plugin_root="${profile_root}/node_modules"

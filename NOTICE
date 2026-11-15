@@ -1,0 +1,51 @@
+deepseek-harness-hardened
+Copyright (c) 2026 cc-gkb (modifications)
+
+This repository is a modified version of DeepSeek Harness Docker:
+
+  Project:  runzhliu/deepseek-harness-docker
+  URL:      https://github.com/runzhliu/deepseek-harness-docker
+  Commit:   52b155d941d0a1fea75d494638d784d3edcd165a
+  License:  MIT, Copyright (c) 2026 DeepSeek Harness Docker contributors
+
+It was imported as a single snapshot (no upstream history). It is not
+affiliated with, endorsed by, or supported by the upstream project or
+DeepSeek. The changes are listed in UPSTREAM.md. The upstream MIT license
+text is kept in LICENSE; plugins/dsh-alertmanager/LICENSE is the upstream
+MIT license of that plugin, unchanged. The upstream project's removed
+remote-desktop, sandbox, browser-flavor, LAN, Podman and Helm components are
+not part of this repository.
+
+Third-party software installed into the container images (not vendored in
+this repository; versions pinned by committed lockfiles or checksums):
+
+  @deepseek-ai/dsh 0.2.2-rc.3, @deepseek-ai/dsh-browser-use 0.2.2-rc.3,
+  @deepseek-ai/dsh-experimental-browser-use-playwright-mcp 0.2.2-rc.3
+    https://www.npmjs.com/package/@deepseek-ai/dsh - MIT (npm metadata)
+    The DSH plugin manager is patched at image build time
+    (image/patches/dsh-plugin-manager-no-remote-detail.mjs).
+
+  dshmarket 1.66.9 (market and superagent images)
+    https://www.npmjs.com/package/dshmarket, https://github.com/dsh-market/dsh-market
+    MIT, Copyright (c) 2026 fkysly and dsh-market contributors.
+    Patched at image build time (image/patches/dshmarket-hardening.mjs);
+    image/patches/dshmarket/regions.js and region-probe.js replace two of
+    its modules and are derived from them (same license).
+
+  DeepSeek Super Agent prototype, commit 6337fc823ce20251c8de8085948165c81aaa701e
+  (superagent image)
+    https://github.com/deepseek-ai/dsh-superagent-prototype
+    MIT, Copyright (c) 2026 DeepSeek Harness Team. Modified by
+    superagent/container-compat.patch (from upstream DeepSeek Harness Docker).
+
+  pnpm 10.15.1 and 11.7.0 - MIT (npm metadata)
+  GitHub CLI 2.103.3 (superagent image) - https://github.com/cli/cli, MIT
+  Node.js base image docker.io/library/node:24-trixie (pinned by digest) and
+  Debian packages, under their respective licenses.
+
+Vendored in this repository (used only by the offline checks, not shipped in
+the images):
+
+  js-yaml 4.1.0 - tests/lib/vendor/js-yaml-4.1.0.mjs
+    https://github.com/nodeca/js-yaml - MIT, Copyright (C) 2011-2015 by
+    Vitaly Puzrin; license text in tests/lib/vendor/js-yaml-4.1.0.LICENSE.

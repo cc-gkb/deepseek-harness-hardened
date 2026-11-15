@@ -5,4 +5,19 @@ set -eu
 # no-new-privileges. Chromium's setuid/user-namespace sandbox cannot initialize
 # under that policy, so keep the exception scoped to the already isolated
 # browser process instead of weakening the container.
-exec /usr/bin/chromium --no-sandbox "$@"
+#
+# Background networking that serves no purpose for an automated, logged-out
+# browser is switched off (see SECURITY.md): Google service and component
+# update traffic, sync, domain reliability reports, hyperlink auditing pings
+# and crash uploads. Metrics are recorded locally only and never uploaded.
+exec /usr/bin/chromium \
+  --no-sandbox \
+  --disable-background-networking \
+  --disable-component-update \
+  --disable-sync \
+  --disable-domain-reliability \
+  --no-pings \
+  --disable-breakpad \
+  --metrics-recording-only \
+  --disable-features=MediaRouter,OptimizationHints \
+  "$@"

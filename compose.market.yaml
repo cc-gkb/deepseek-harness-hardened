@@ -3,8 +3,11 @@ services:
     build:
       dockerfile: Dockerfile.market
       args:
-        BASE_IMAGE: ${DSH_IMAGE_REPOSITORY:-runzhliu/deepseek-harness}:${DSH_IMAGE_VERSION:-0.2.2-rc.3-r1}
+        BASE_IMAGE: ${DSH_IMAGE:-ghcr.io/cc-gkb/deepseek-harness-hardened@sha256:0000000000000000000000000000000000000000000000000000000000000000}
         DSH_MARKET_VERSION: ${DSH_MARKET_VERSION:-1.66.9}
-        MARKET_IMAGE_VERSION: ${MARKET_IMAGE_VERSION:-0.2.2-rc.3-r1-market.1}
-        NODE_IMAGE: ${NODE_IMAGE:-node:24-trixie}
-    image: ${DSH_IMAGE_REPOSITORY:-runzhliu/deepseek-harness}:${MARKET_IMAGE_VERSION:-0.2.2-rc.3-r1-market.1}
+        MARKET_IMAGE_VERSION: ${MARKET_IMAGE_VERSION:-0.2.2-rc.3-h1-market}
+        NODE_IMAGE: ${NODE_IMAGE:-docker.io/library/node:24-trixie@sha256:6e5d4c38403930b420404f190be8563396dca2bd156a6cb4722707b0efcf6fc1}
+    image: ${DSH_MARKET_IMAGE:-ghcr.io/cc-gkb/deepseek-harness-hardened@sha256:0000000000000000000000000000000000000000000000000000000000000000}
+    environment:
+      DSH_MARKET_ONLINE_CATALOG: ${DSH_MARKET_ONLINE_CATALOG:-0}
+      DSH_MARKET_ALLOW_UNPINNED: ${DSH_MARKET_ALLOW_UNPINNED:-0}

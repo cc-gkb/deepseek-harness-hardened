@@ -1,206 +1,410 @@
+# Continuous integration: no secrets, no registry login,
+# nothing is pushed. Runs on every pull request and every branch push.
+# Builds the default, market and superagent variants on native amd64 and
+# arm64 runners (no QEMU) and runs every test, including the container-level
+# checks: reproducibility, non-root runtime, published ports, egress capture,
+# build-log scan, labels, vulnerability scan, SBOM and provenance through
+# imagetools, smoke tests with the pnpm guard bypasses, and workflow lint.
+#
+# Every downloaded tool is pinned by version and sha256 (verified before
+# use); every action is pinned by commit SHA (.github/action-pins.json).
 name: CI
 
 on:
   pull_request:
   push:
     branches:
-      - main
+      - '**'
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_IMAGE: docker.io/library/node:24-trixie@sha256:6e5d4c38403930b420404f190be8563396dca2bd156a6cb4722707b0efcf6fc1
+  DSH_VERSION: 0.2.2-rc.3
+  PNPM_VERSION: 10.15.1
+  DSH_MARKET_VERSION: 1.66.9
+  IMAGE_VERSION: 0.2.2-rc.3-h1
+  RIPGREP_APT_VERSION: 14.1.0-1
+  TCPDUMP_APT_VERSION: 4.99.4-3ubuntu4.24.04.1
+  ACTIONLINT_VERSION: 1.7.12
+  ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+  ZIZMOR_VERSION: 1.32.0
+  ZIZMOR_SHA256: bb110cc765eca9cd7efb2e284a956be5974c60027b0970f16397d86208a9957b
+  SHELLCHECK_VERSION: 0.11.0
+  SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+  TRIVY_VERSION: 0.76.2
+  TRIVY_SHA256_X64: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+  TRIVY_SHA256_ARM64: ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c367c3
+  ZOT_VERSION: 2.1.23
+  ZOT_SHA256: 8a6e77686bc0e7751766c49828cff6c66b115c854d350c9d936b855463f6c973
 
 jobs:
-  manifests:
-    name: Compose and Helm
+  checks:
+    name: Static checks and offline tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-      - uses: azure/setup-helm@v5
-        with:
-          version: v3.18.4
-      - run: make verify
+          package-manager-cache: false
+      - name: Install ripgrep
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends "ripgrep=${RIPGREP_APT_VERSION}"
+      - name: Repository files are mode 100644 text, no binaries
+        run: node tests/repo-files-check.mjs
+      - name: Offline checks (file modes, syntax, unit tests, removal, ports, hosts, telemetry-off, allowlist, versions, workflows)
+        run: make check
+      - name: Market allowlist against registry.npmjs.org
+        run: make allowlist-check-online
+      - name: Market route authentication on the patched dshmarket
+        run: |
+          work="${RUNNER_TEMP}/dshmarket"
+          mkdir -p "${work}"
+          cp market/package.json market/package-lock.json market/.npmrc "${work}/"
+          (cd "${work}" && npm ci --omit=dev --no-audit --no-fund --strict-allow-scripts --ignore-scripts)
+          node image/patches/dshmarket-hardening.mjs "${work}/node_modules/dshmarket"
+          rm -rf "${work}/node_modules/dshmarket/src"
+          sh scripts/check-no-mirror-hosts "${work}/node_modules/dshmarket"
+          node tests/market-routes-auth.test.mjs "${work}/node_modules/dshmarket"
+      - name: Compose files publish only 127.0.0.1:3080
+        run: |
+          make compose-check
+          for files in "-f compose.yaml" "-f compose.yaml -f compose.market.yaml" "-f compose.yaml -f compose.superagent.yaml"; do
+            # shellcheck disable=SC2086
+            docker compose ${files} config --format json \
+              | jq -e '[.services[] | (.ports // [])[]] | length == 1 and all(.host_ip == "127.0.0.1" and .target == 3080 and .published == "3080")' >/dev/null \
+              || { echo "compose ${files}: ports other than 127.0.0.1:3080" >&2; exit 1; }
+          done
 
-  image:
-    name: Image smoke (${{ matrix.platform }})
+  workflow-lint:
+    name: Workflow, action pin and shell lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned actionlint, zizmor and shellcheck
+        run: |
+          bin="${RUNNER_TEMP}/bin"
+          mkdir -p "${bin}"
+          fetch() {
+            curl --fail --silent --show-error --location --retry 3 --output "$2" "$1"
+            echo "$3  $2" | sha256sum --check --strict -
+          }
+          fetch "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" "${RUNNER_TEMP}/actionlint.tgz" "${ACTIONLINT_SHA256}"
+          tar -xzf "${RUNNER_TEMP}/actionlint.tgz" -C "${bin}" actionlint
+          fetch "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/zizmor-x86_64-unknown-linux-gnu.tar.gz" "${RUNNER_TEMP}/zizmor.tgz" "${ZIZMOR_SHA256}"
+          tar -xzf "${RUNNER_TEMP}/zizmor.tgz" -C "${bin}" zizmor
+          fetch "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" "${RUNNER_TEMP}/shellcheck.txz" "${SHELLCHECK_SHA256}"
+          tar -xJf "${RUNNER_TEMP}/shellcheck.txz" -C "${RUNNER_TEMP}" "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+          mv "${RUNNER_TEMP}/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" "${bin}/shellcheck"
+          echo "${bin}" >> "${GITHUB_PATH}"
+      - name: actionlint
+        run: actionlint -shellcheck "$(command -v shellcheck)" .github/workflows/*.yml
+      - name: zizmor (offline audits)
+        run: zizmor --offline --min-severity medium .github/workflows/
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          shellcheck --severity=warning --shell=sh scripts/deepseek-harness-entrypoint scripts/deepseek-harness-market-entrypoint \
+            scripts/deepseek-harness-superagent-entrypoint scripts/dsh-container scripts/chromium-docker \
+            scripts/check-no-mirror-hosts scripts/assert-no-desktop.sh scripts/ci/node-modules-manifest.sh \
+            scripts/require-real-digest.sh tests/removal-check.sh tests/telemetry-off-check.sh tests/allowlist-check.sh \
+            tests/placeholder-check.sh
+          shellcheck --severity=warning --shell=bash scripts/smoke.sh scripts/check-version-consistency.sh scripts/ci/egress-capture.sh
+      - name: Action pins resolve to their release tags (read-only GitHub API)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node -e 'for (const [repo, pin] of Object.entries(require("./.github/action-pins.json").pins)) console.log(repo, pin.sha, pin.tag)' |
+          while read -r repo sha tag; do
+            # The tag must point at the pinned commit (annotated tags are peeled).
+            ref="$(gh api "repos/${repo}/git/ref/tags/${tag}")"
+            type="$(jq -r .object.type <<<"${ref}")"
+            target="$(jq -r .object.sha <<<"${ref}")"
+            if [ "${type}" = tag ]; then
+              target="$(gh api "repos/${repo}/git/tags/${target}" --jq .object.sha)"
+            fi
+            if [ "${target}" != "${sha}" ]; then
+              echo "${repo}@${tag} points at ${target}, pinned ${sha}" >&2
+              exit 1
+            fi
+            # The commit must exist in the action's own repository.
+            gh api "repos/${repo}/commits/${sha}" --jq .sha >/dev/null
+            echo "ok ${repo}@${sha} = ${tag}"
+          done
+
+  images:
+    name: Build and smoke (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 120
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: linux/amd64
-            suffix: amd64
+          - arch: amd64
             runner: ubuntu-24.04
-          - platform: linux/arm64
-            suffix: arm64
+          - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          load: true
-          tags: localhost/deepseek-harness:ci-${{ matrix.suffix }}
-          cache-from: type=gha,scope=${{ matrix.suffix }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.suffix }}
-          build-args: |
-            IMAGE_VERSION=0.2.2-rc.3-r1
-            IMAGE_REVISION=${{ github.sha }}
-      - run: ./scripts/smoke.sh localhost/deepseek-harness:ci-${{ matrix.suffix }} 0.2.2-rc.3 10.15.1
-      - name: Reclaim build cache before the Podman import
-        if: matrix.platform == 'linux/amd64'
-        run: |
-          docker buildx prune --all --force
-          df -h "${RUNNER_TEMP}"
-      - name: Install rootless Podman Compose
-        if: matrix.platform == 'linux/amd64'
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install pinned tcpdump and trivy
         run: |
           sudo apt-get update
-          sudo apt-get install --yes podman uidmap slirp4netns fuse-overlayfs python3-venv
-          python3 -m venv "${RUNNER_TEMP}/podman-compose"
-          "${RUNNER_TEMP}/podman-compose/bin/pip" install --disable-pip-version-check podman-compose==1.6.0
-          echo "${RUNNER_TEMP}/podman-compose/bin" >> "${GITHUB_PATH}"
-          podman info --format '{{.Host.Security.Rootless}}'
-          "${RUNNER_TEMP}/podman-compose/bin/podman-compose" version
-      - name: Import the tested image into rootless Podman
-        if: matrix.platform == 'linux/amd64'
-        run: docker save localhost/deepseek-harness:ci-amd64 | podman load
-      - name: Rootless Podman smoke
-        if: matrix.platform == 'linux/amd64'
-        run: ./scripts/podman-smoke.sh localhost/deepseek-harness:ci-amd64 0.2.2-rc.3
+          sudo apt-get install --yes --no-install-recommends "tcpdump=${TCPDUMP_APT_VERSION}"
+          case "${RUNNER_ARCH}" in
+            X64) asset=Linux-64bit; sum="${TRIVY_SHA256_X64}" ;;
+            ARM64) asset=Linux-ARM64; sum="${TRIVY_SHA256_ARM64}" ;;
+            *) echo "unsupported runner ${RUNNER_ARCH}" >&2; exit 1 ;;
+          esac
+          curl --fail --silent --show-error --location --retry 3 --output "${RUNNER_TEMP}/trivy.tgz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_${asset}.tar.gz"
+          echo "${sum}  ${RUNNER_TEMP}/trivy.tgz" | sha256sum --check --strict -
+          mkdir -p "${RUNNER_TEMP}/bin"
+          tar -xzf "${RUNNER_TEMP}/trivy.tgz" -C "${RUNNER_TEMP}/bin" trivy
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+      - name: Build default
+        run: |
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "${GITHUB_ENV}"
+          docker build --pull --progress plain \
+            --build-arg NODE_IMAGE="${NODE_IMAGE}" \
+            --build-arg IMAGE_VERSION="${IMAGE_VERSION}" \
+            --build-arg IMAGE_REVISION="${GITHUB_SHA}" \
+            --build-arg SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+            --tag "dhd-ci:default-${{ matrix.arch }}" . 2>&1 | tee build-default.log
+      - name: Smoke default
+        run: bash scripts/smoke.sh "dhd-ci:default-${{ matrix.arch }}" "${DSH_VERSION}" "${PNPM_VERSION}"
+      - name: Reproducible node_modules (second build without cache)
+        run: |
+          docker build --no-cache --progress plain \
+            --build-arg NODE_IMAGE="${NODE_IMAGE}" \
+            --build-arg IMAGE_VERSION="${IMAGE_VERSION}" \
+            --build-arg IMAGE_REVISION="${GITHUB_SHA}" \
+            --build-arg SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
+            --tag "dhd-ci:repro-${{ matrix.arch }}" . > build-repro.log 2>&1
+          first="$(sh scripts/ci/node-modules-manifest.sh "dhd-ci:default-${{ matrix.arch }}")"
+          second="$(sh scripts/ci/node-modules-manifest.sh "dhd-ci:repro-${{ matrix.arch }}")"
+          echo "node_modules manifest: ${first} / ${second}"
+          docker image inspect --format '{{.Id}}' "dhd-ci:default-${{ matrix.arch }}" "dhd-ci:repro-${{ matrix.arch }}"
+          [ "${first}" = "${second}" ] || { echo "node_modules differ between two builds of the same commit" >&2; exit 1; }
+          docker image rm "dhd-ci:repro-${{ matrix.arch }}"
+      - name: Build market
+        run: |
+          sh scripts/require-real-digest.sh "dhd-ci:default-${{ matrix.arch }}"
+          docker build --file Dockerfile.market --progress plain \
+            --build-arg NODE_IMAGE="${NODE_IMAGE}" \
+            --build-arg BASE_IMAGE="dhd-ci:default-${{ matrix.arch }}" \
+            --build-arg MARKET_IMAGE_VERSION="${IMAGE_VERSION}-market" \
+            --tag "dhd-ci:market-${{ matrix.arch }}" . 2>&1 | tee build-market.log
+      - name: Smoke market
+        run: bash scripts/smoke.sh "dhd-ci:market-${{ matrix.arch }}" "${DSH_VERSION}" "${PNPM_VERSION}" "${DSH_MARKET_VERSION}"
+      - name: Placeholder base image fails the build
+        run: |
+          # Without BASE_IMAGE both variants fall back to the all-zero
+          # placeholder digest; the build has to fail, never use a tag.
+          for variant in market superagent; do
+            if docker build --file "Dockerfile.${variant}" --progress plain \
+                --build-arg NODE_IMAGE="${NODE_IMAGE}" \
+                --tag "dhd-ci:placeholder-${variant}" . > "placeholder-${variant}.log" 2>&1; then
+              echo "Dockerfile.${variant} built with the placeholder base image" >&2
+              exit 1
+            fi
+            if ! grep -E -i 'placeholder|not found|manifest unknown' "placeholder-${variant}.log"; then
+              echo "Dockerfile.${variant} failed for an unexpected reason:" >&2
+              tail -20 "placeholder-${variant}.log" >&2
+              exit 1
+            fi
+          done
+          if sh scripts/require-real-digest.sh "$(docker compose config --images)"; then
+            echo "compose.yaml default image passed the placeholder check" >&2
+            exit 1
+          fi
+      - name: Build superagent
+        run: |
+          sh scripts/require-real-digest.sh "dhd-ci:market-${{ matrix.arch }}"
+          docker build --file Dockerfile.superagent --progress plain \
+            --build-arg NODE_IMAGE="${NODE_IMAGE}" \
+            --build-arg BASE_IMAGE="dhd-ci:market-${{ matrix.arch }}" \
+            --build-arg SUPERAGENT_IMAGE_VERSION="${IMAGE_VERSION}-superagent" \
+            --build-arg IMAGE_REVISION="${GITHUB_SHA}" \
+            --tag "dhd-ci:superagent-${{ matrix.arch }}" . 2>&1 | tee build-superagent.log
+      - name: Smoke superagent
+        run: |
+          bash scripts/smoke.sh "dhd-ci:superagent-${{ matrix.arch }}" "${DSH_VERSION}" "${PNPM_VERSION}" "${DSH_MARKET_VERSION}"
+          node scripts/superagent-smoke.cjs "dhd-ci:superagent-${{ matrix.arch }}"
+          docker run --rm --entrypoint gh "dhd-ci:superagent-${{ matrix.arch }}" help environment | grep -E '^ *GH_TELEMETRY'
+      - name: Build logs name no mirror host and no unreviewed install script
+        run: |
+          mkdir -p build-logs
+          cp build-*.log build-logs/
+          sh scripts/check-no-mirror-hosts build-logs
+          if rg -i 'install-scripts not yet covered' build-logs; then
+            echo "a build log names an unreviewed install script (above)" >&2
+            exit 1
+          fi
+      - name: Labels and size
+        run: |
+          for variant in default market superagent; do
+            suffix=""; [ "${variant}" = default ] || suffix="-${variant}"
+            docker image inspect "dhd-ci:${variant}-${{ matrix.arch }}" --format '{{json .Config.Labels}}' | jq -e \
+              --arg version "${IMAGE_VERSION}${suffix}" '
+                .["org.opencontainers.image.source"] == "https://github.com/cc-gkb/deepseek-harness-hardened"
+                and .["org.opencontainers.image.version"] == $version
+                and (.["org.opencontainers.image.base.name"] | contains("@sha256:"))
+                and .["io.github.cc-gkb.deepseek-harness-hardened.upstream.revision"] == "52b155d941d0a1fea75d494638d784d3edcd165a"
+                and .["io.github.cc-gkb.deepseek-harness-hardened.chromium.mode"] == "headless"' >/dev/null \
+              || { echo "unexpected labels on the ${variant} image" >&2; exit 1; }
+            size="$(docker image inspect "dhd-ci:${variant}-${{ matrix.arch }}" --format '{{.Size}}')"
+            echo "${variant}: ${size} bytes"
+            [ "${size}" -le 3221225472 ] || { echo "${variant} image is larger than 3 GiB" >&2; exit 1; }
+          done
+          [ "$(docker image inspect "dhd-ci:default-${{ matrix.arch }}" --format '{{json .Config.ExposedPorts}}')" = '{"3080/tcp":{}}' ]
+      - name: Egress capture (idle start, telemetry off)
+        run: |
+          bash scripts/ci/egress-capture.sh "dhd-ci:default-${{ matrix.arch }}" default 60
+          bash scripts/ci/egress-capture.sh "dhd-ci:market-${{ matrix.arch }}" market 60 market
+          bash scripts/ci/egress-capture.sh "dhd-ci:superagent-${{ matrix.arch }}" superagent 60 market
+      - name: Vulnerability and secret scan (trivy)
+        run: |
+          for variant in default market superagent; do
+            trivy image --quiet --skip-version-check \
+              --db-repository ghcr.io/aquasecurity/trivy-db --java-db-repository ghcr.io/aquasecurity/trivy-java-db \
+              --scanners vuln,secret --severity CRITICAL,HIGH --ignore-unfixed \
+              --format sarif --output "trivy-${variant}.sarif" "dhd-ci:${variant}-${{ matrix.arch }}"
+            trivy image --quiet --skip-version-check --skip-db-update --skip-java-db-update \
+              --scanners vuln,secret --severity CRITICAL --ignore-unfixed --exit-code 1 \
+              "dhd-ci:${variant}-${{ matrix.arch }}"
+          done
+      - name: Tampered lockfile integrity breaks the build
+        if: matrix.arch == 'amd64'
+        run: |
+          tamper="${RUNNER_TEMP}/tamper"
+          rm -rf "${tamper}" && cp -R . "${tamper}"
+          node -e '
+            const fs = require("node:fs"), file = process.argv[1]
+            const lock = JSON.parse(fs.readFileSync(file, "utf8"))
+            const entry = lock.packages["node_modules/@deepseek-ai/dsh"]
+            const i = "sha512-".length + 10
+            entry.integrity = entry.integrity.slice(0, i) + (entry.integrity[i] === "A" ? "B" : "A") + entry.integrity.slice(i + 1)
+            fs.writeFileSync(file, JSON.stringify(lock, null, 2) + "\n")' "${tamper}/image/dsh/package-lock.json"
+          if docker build --no-cache --progress plain --build-arg NODE_IMAGE="${NODE_IMAGE}" "${tamper}" > tamper-default.log 2>&1; then
+            echo "a tampered image/dsh lockfile integrity did not break the build" >&2; exit 1
+          fi
+          grep -q EINTEGRITY tamper-default.log || { tail -n 40 tamper-default.log; echo "expected EINTEGRITY from npm ci" >&2; exit 1; }
+          rm -rf "${tamper}" && cp -R . "${tamper}"
+          node -e '
+            const fs = require("node:fs"), [allow, lockFile] = process.argv.slice(1)
+            const list = JSON.parse(fs.readFileSync(allow, "utf8")), lock = JSON.parse(fs.readFileSync(lockFile, "utf8"))
+            const i = "sha512-".length + 10, value = list[0].integrity
+            const bad = value.slice(0, i) + (value[i] === "A" ? "B" : "A") + value.slice(i + 1)
+            list[0].integrity = bad; lock.packages["node_modules/dshmarket"].integrity = bad
+            fs.writeFileSync(allow, JSON.stringify(list, null, 2) + "\n"); fs.writeFileSync(lockFile, JSON.stringify(lock, null, 2) + "\n")' \
+            "${tamper}/market/plugin-allowlist.lock.json" "${tamper}/market/package-lock.json"
+          if docker build --no-cache --progress plain --file "${tamper}/Dockerfile.market" --build-arg NODE_IMAGE="${NODE_IMAGE}" \
+              --build-arg BASE_IMAGE="dhd-ci:default-${{ matrix.arch }}" "${tamper}" > tamper-market.log 2>&1; then
+            echo "a consistently tampered allowlist and market lockfile did not break the build" >&2; exit 1
+          fi
+          grep -q 'registry integrity' tamper-market.log || { tail -n 40 tamper-market.log; echo "expected the online allowlist check to fail" >&2; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ci-evidence-${{ matrix.arch }}
+          path: |
+            build-*.log
+            tamper-*.log
+            egress-*.txt
+            trivy-*.sarif
+          retention-days: 7
+          if-no-files-found: warn
 
-  lan-gateway:
-    name: HTTPS LAN gateway smoke
+  attestations:
+    name: SBOM and provenance survive imagetools
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Local OCI registry (pinned zot binary, loopback only)
+        run: |
+          curl --fail --silent --show-error --location --retry 3 --output "${RUNNER_TEMP}/zot" \
+            "https://github.com/project-zot/zot/releases/download/v${ZOT_VERSION}/zot-linux-amd64-minimal"
+          echo "${ZOT_SHA256}  ${RUNNER_TEMP}/zot" | sha256sum --check --strict -
+          chmod 0755 "${RUNNER_TEMP}/zot"
+          printf '{"storage":{"rootDirectory":"%s"},"http":{"address":"127.0.0.1","port":"5000"},"log":{"level":"warn"}}\n' \
+            "${RUNNER_TEMP}/zot-data" > "${RUNNER_TEMP}/zot.json"
+          nohup "${RUNNER_TEMP}/zot" serve "${RUNNER_TEMP}/zot.json" > "${RUNNER_TEMP}/zot.log" 2>&1 &
+          for _ in $(seq 1 30); do curl --silent --fail http://127.0.0.1:5000/v2/ >/dev/null && break; sleep 1; done
+          curl --silent --fail http://127.0.0.1:5000/v2/ >/dev/null
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [registry."127.0.0.1:5000"]
+              http = true
+              insecure = true
+      - name: Build default (OCI layout, SBOM, max provenance)
+        id: default
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
-          load: true
-          tags: deepseek-harness:ci-lan
-          cache-from: type=gha,scope=lan-amd64
-          cache-to: type=gha,mode=max,scope=lan-amd64
+          pull: true
+          provenance: mode=max
+          sbom: true
+          outputs: type=oci,tar=false,dest=${{ runner.temp }}/oci/default
           build-args: |
-            IMAGE_VERSION=0.2.2-rc.3-r1
+            NODE_IMAGE=${{ env.NODE_IMAGE }}
+            IMAGE_VERSION=${{ env.IMAGE_VERSION }}
             IMAGE_REVISION=${{ github.sha }}
-      - run: CADDY_IMAGE=caddy:2.11.4-alpine ./scripts/lan-smoke.sh deepseek-harness ci-lan
-
-  ungoogled:
-    name: Ungoogled Chromium smoke (${{ matrix.platform }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux/amd64
-            suffix: amd64
-            runner: ubuntu-24.04
-          - platform: linux/arm64
-            suffix: arm64
-            runner: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          load: true
-          tags: deepseek-harness:ci-ungoogled-${{ matrix.suffix }}
-          cache-from: type=gha,scope=ungoogled-${{ matrix.suffix }}
-          cache-to: type=gha,mode=max,scope=ungoogled-${{ matrix.suffix }}
-          build-args: |
-            IMAGE_VERSION=0.2.2-rc.3-r1-ungoogled.1
-            IMAGE_REVISION=${{ github.sha }}
-            CHROMIUM_FLAVOR=ungoogled
-            UNGOOGLED_CHROMIUM_VERSION=152.0.7977.82-1
-            UNGOOGLED_CHROMIUM_AMD64_SHA256=2c6e464e030f87145e42553c5aa539f6e62163ce677d3eace3c51b4fcbd5e347
-            UNGOOGLED_CHROMIUM_ARM64_SHA256=1909f42dcc3661bc213f2cf3b5232a9d3c850913b36efa7267ed6499f6cbf87d
-      - run: ./scripts/smoke.sh deepseek-harness:ci-ungoogled-${{ matrix.suffix }} 0.2.2-rc.3 10.15.1 "" ungoogled 152.0.7977.82-1
-
-  optional-market:
-    name: Market and Super Agent smoke (${{ matrix.platform }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux/amd64
-            suffix: amd64
-            runner: ubuntu-24.04
-          - platform: linux/arm64
-            suffix: arm64
-            runner: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v7
-      - run: docker build --build-arg IMAGE_VERSION=0.2.2-rc.3-r1 --build-arg IMAGE_REVISION=${{ github.sha }} --tag deepseek-harness:ci-market-base-${{ matrix.suffix }} .
-      - run: >-
-          docker build
-          --file Dockerfile.market
-          --build-arg BASE_IMAGE=deepseek-harness:ci-market-base-${{ matrix.suffix }}
-          --build-arg MARKET_IMAGE_VERSION=0.2.2-rc.3-r1-market.1
-          --tag deepseek-harness:ci-market-${{ matrix.suffix }}
-          .
-      - run: ./scripts/smoke.sh deepseek-harness:ci-market-${{ matrix.suffix }} 0.2.2-rc.3 10.15.1 1.66.9
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-      - name: Build the optional Super Agent variant
-        run: >-
-          docker build --file Dockerfile.superagent
-          --build-arg BASE_IMAGE=deepseek-harness:ci-market-${{ matrix.suffix }}
-          --build-arg IMAGE_REVISION=${{ github.sha }}
-          --tag deepseek-harness:ci-superagent-${{ matrix.suffix }} .
-      - run: ./scripts/smoke.sh deepseek-harness:ci-superagent-${{ matrix.suffix }} 0.2.2-rc.3 10.15.1 1.66.9
-      - run: node scripts/superagent-smoke.cjs deepseek-harness:ci-superagent-${{ matrix.suffix }}
-
-  bwrap-sandbox:
-    name: Bubblewrap sandbox fallback
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - run: >-
-          docker build
-          --build-arg IMAGE_VERSION=0.2.2-rc.3-r1
-          --build-arg IMAGE_REVISION=${{ github.sha }}
-          --tag deepseek-harness:ci-bwrap-base
-          .
-      - run: >-
-          docker build
-          --file Dockerfile.bwrap
-          --build-arg BASE_IMAGE=deepseek-harness:ci-bwrap-base
-          --build-arg BWRAP_IMAGE_VERSION=0.2.2-rc.3-r1-bwrap.1
-          --tag deepseek-harness:ci-bwrap
-          .
-      - run: ./scripts/smoke.sh deepseek-harness:ci-bwrap 0.2.2-rc.3 10.15.1
-      - name: Verify bubblewrap confinement boundary
-        shell: bash
+      - name: Attestations in the OCI layout, then after imagetools create
+        env:
+          DIGEST: ${{ steps.default.outputs.digest }}
         run: |
-          set +e
-          output="$(./scripts/bwrap-smoke.sh deepseek-harness:ci-bwrap 2>&1)"
-          status=$?
-          set -e
-          printf '%s\n' "${output}"
-          if [ "${status}" -eq 0 ]; then
-            exit 0
-          fi
-          # GitHub's hosted runner is itself nested and locks the container
-          # root mount to its outer namespace. Real Docker/NAS hosts and local
-          # release validation run this exact capability-free test normally.
-          if printf '%s\n' "${output}" | grep -Fqx 'bwrap: Failed to make / slave: Permission denied'; then
-            echo '::warning::Hosted runner cannot change its outer-owned root mount propagation; bwrap image/runtime smoke passed, and the confinement test must pass on a release Docker host.'
-            exit 0
-          fi
-          exit "${status}"
+          layout="${RUNNER_TEMP}/oci/default"
+          jq -e '[.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest")] | length >= 1' "${layout}/index.json" >/dev/null \
+            || node -e '
+              const fs = require("node:fs"), path = require("node:path"), dir = process.argv[1]
+              const read = d => JSON.parse(fs.readFileSync(path.join(dir, "blobs", ...d.split(":")), "utf8"))
+              const index = JSON.parse(fs.readFileSync(path.join(dir, "index.json"), "utf8"))
+              const found = index.manifests.flatMap(m => m.mediaType.includes("index") ? read(m.digest).manifests : [m])
+                .some(m => m.annotations?.["vnd.docker.reference.type"] === "attestation-manifest")
+              if (!found) { console.error("no attestation manifest in the OCI layout"); process.exit(1) }' "${layout}"
+          docker buildx imagetools create --tag "127.0.0.1:5000/dhd-ci:attest" "oci-layout://${layout}@${DIGEST}"
+          sbom="$(docker buildx imagetools inspect "127.0.0.1:5000/dhd-ci:attest" --format '{{json .SBOM}}')"
+          provenance="$(docker buildx imagetools inspect "127.0.0.1:5000/dhd-ci:attest" --format '{{json .Provenance}}')"
+          [ -n "${sbom}" ] && [ "${sbom}" != null ] && [ "${sbom}" != '{}' ] || { echo "SBOM missing after imagetools create" >&2; exit 1; }
+          [ -n "${provenance}" ] && [ "${provenance}" != null ] && [ "${provenance}" != '{}' ] || { echo "provenance missing after imagetools create" >&2; exit 1; }
+          jq -e '.. | objects | select(has("buildType")) | .buildType' <<<"${provenance}" >/dev/null
+          for package in '@deepseek-ai/dsh 0.2.2-rc.3' 'pnpm 10.15.1'; do
+            # shellcheck disable=SC2086
+            set -- ${package}
+            jq -e --arg name "$1" --arg version "$2" '[.. | objects | select(.name? == $name and .versionInfo? == $version)] | length >= 1' <<<"${sbom}" >/dev/null \
+              || { echo "SBOM does not list $1@$2" >&2; exit 1; }
+          done
+          echo "SBOM and provenance present after imagetools create"

@@ -1,0 +1,10 @@
+{
+  "name": "dhd-image-market",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Locked install of the dshmarket plugin market for the hardened market variant. Generated lockfile; dshmarket is also pinned by sha512 in plugin-allowlist.lock.json.",
+  "license": "MIT",
+  "dependencies": {
+    "dshmarket": "1.66.9"
+  }
+}

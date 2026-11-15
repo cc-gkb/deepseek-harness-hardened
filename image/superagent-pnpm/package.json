@@ -1,0 +1,10 @@
+{
+  "name": "dhd-image-superagent-pnpm",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Locked pnpm used only in the superagent builder stage. Generated lockfile; see UPSTREAM.md.",
+  "license": "MIT",
+  "dependencies": {
+    "pnpm": "11.7.0"
+  }
+}

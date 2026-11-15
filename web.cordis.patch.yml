@@ -3,27 +3,69 @@
 # ports must remain loopback-only; this Web API can execute code.
 - insert:
     # Official Browser Use owns model-facing page inspection and interaction.
-    # Attach it to the same persistent Chromium shown by the desktop plugin so
-    # Agent automation and human takeover share tabs, cookies, and login state.
+    # It attaches to the image's headless Chromium, which runs with its own
+    # logged-out profile and exposes CDP on container loopback only.
     - id: browser-use
       name: '@deepseek-ai/dsh-browser-use'
-      disabled: !!js process.env.DSH_BROWSER_USE_ENABLED === '0' || process.env.DSH_DESKTOP_ENABLED === '0'
+      disabled: !!js process.env.DSH_BROWSER_USE_ENABLED === '0'
     - id: browser-use-playwright-mcp
       name: '@deepseek-ai/dsh-experimental-browser-use-playwright-mcp'
-      disabled: !!js process.env.DSH_BROWSER_USE_ENABLED === '0' || process.env.DSH_DESKTOP_ENABLED === '0'
+      disabled: !!js process.env.DSH_BROWSER_USE_ENABLED === '0'
       config:
         mode: attach
         endpoint: 'http://127.0.0.1:9222'
-    - id: browser-desktop
-      name: '@runzhliu/dsh-browser-desktop'
-      disabled: !!js process.env.DSH_DESKTOP_ENABLED === '0'
-      config:
-        cdpBaseUrl: 'http://127.0.0.1:9222'
-        desktopPort: !!js Number(process.env.DSH_DESKTOP_PUBLIC_PORT ?? 6080)
-        desktopPath: !!js "'/novnc-' + process.env.DSH_NOVNC_ASSET_REVISION + '/vnc.html?autoconnect=1&resize=scale&view_only=0&reconnect=1'"
 
 - id: webserver
   name: '@deepseek-ai/dsh-host-webserver'
   config:
     host: '127.0.0.1'
     port: !!js ctx.webStartup.port ?? 3080
+
+# ── Privacy defaults ──────────────────────────────────────
+# Id-targeted overrides: each sets `disabled: true` on a row that the official
+# composition defines. DSH logs "patch: entry ... not found" and continues for
+# a row that is not loaded (optional bundles such as recommendations and
+# Liveshare are not loaded by default).
+#
+# OTel export of session-log prefixes (released only after feedback) and
+# the OTel provider row itself. DSH_TELEMETRY_DISABLED=1 and a loopback
+# discard OTLP URL are also set by the image.
+- id: session-telemetry-otel
+  disabled: true
+- id: otel
+  disabled: true
+# Product analytics (desktop profile only; the entrypoint refuses that
+# profile as well).
+- id: desktop-product-telemetry
+  disabled: true
+- id: product-analytics
+  disabled: true
+# Like/Dislike, the feedback dialog and /feedback.
+- id: message-feedback
+  disabled: true
+- id: ui-message-feedback
+  disabled: true
+- id: command-feedback
+  disabled: true
+# Personalized recommendations (optional bundle).
+- id: creation-recommendations
+  disabled: true
+- id: client-ui-creation-recommendations
+  disabled: true
+- id: plugin-recommendations
+  disabled: true
+- id: client-ui-plugin-recommendations
+  disabled: true
+# Experimental Liveshare (optional bundle).
+- id: liveshare-share-host
+  disabled: true
+# Official npm registry only, no fallback mirror.
+- id: plugin-manager
+  config:
+    registry: 'https://registry.npmjs.org/'
+    fallbackRegistries: []
+# The Plugins page races ping requests to the official registry and a
+# third-party mirror to pick a "faster" one. Turn the probe off.
+- id: ui-plugin-manager
+  config:
+    registryProbeEnabled: false

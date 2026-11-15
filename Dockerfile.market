@@ -1,57 +1,93 @@
 # syntax=docker/dockerfile:1.7
 
-ARG NODE_IMAGE=docker.io/library/node:24-trixie
-ARG BASE_IMAGE=docker.io/runzhliu/deepseek-harness:0.2.2-rc.3-r1
+# Market variant of the hardened image. Built FROM the
+# default image produced by the same CI/release run; pass its digest as
+# BASE_IMAGE (CI and release.yml do). The default below is a placeholder
+# digest that cannot be pulled, so a build that forgets BASE_IMAGE fails
+# instead of silently using a mutable tag.
+ARG NODE_IMAGE=docker.io/library/node:24-trixie@sha256:6e5d4c38403930b420404f190be8563396dca2bd156a6cb4722707b0efcf6fc1
+ARG BASE_IMAGE=ghcr.io/cc-gkb/deepseek-harness-hardened@sha256:0000000000000000000000000000000000000000000000000000000000000000
 FROM ${NODE_IMAGE} AS market-installer
 
 ARG DSH_MARKET_VERSION=1.66.9
+ENV NPM_CONFIG_REGISTRY=https://registry.npmjs.org/
 
-# Resolve the optional package in isolation. Installing with DSH itself as
-# npm's prefix could prune bundles that DSH owns outside ordinary dependencies.
-RUN mkdir -p /opt/dshmarket \
-    && npm pack --pack-destination /tmp "dshmarket@${DSH_MARKET_VERSION}" \
-    && tar --extract --gzip \
-      --file "/tmp/dshmarket-${DSH_MARKET_VERSION}.tgz" \
-      --strip-components=1 \
-      --directory /opt/dshmarket \
-    && npm install \
-      --prefix /opt/dshmarket \
-      --package-lock=false \
-      --omit=dev \
-      --no-audit \
-      --no-fund \
-      --ignore-scripts \
-      --legacy-peer-deps \
-    && test "$(node -p 'require("/opt/dshmarket/package.json").version')" = "${DSH_MARKET_VERSION}" \
-    && test -f /opt/dshmarket/LICENSE \
-    && rm -f "/tmp/dshmarket-${DSH_MARKET_VERSION}.tgz" \
-    && npm cache clean --force
+COPY market/ /src/market/
+COPY scripts/check-plugin-allowlist.mjs /src/scripts/check-plugin-allowlist.mjs
+COPY scripts/check-no-mirror-hosts /src/scripts/check-no-mirror-hosts
+COPY image/patches/dshmarket-hardening.mjs /src/image/patches/dshmarket-hardening.mjs
+COPY image/patches/dshmarket/ /src/image/patches/dshmarket/
+COPY tests/market-routes-auth.test.mjs /src/tests/market-routes-auth.test.mjs
+
+# 1. The committed allowlist must be well formed, agree with the market
+#    lockfile and the baked catalog, and match registry.npmjs.org's sha512
+#    for every pinned package. Any mismatch fails the build.
+# 2. dshmarket and its dependencies come from market/package-lock.json via
+#    `npm ci`, which verifies the lockfile sha512 (the same value the
+#    allowlist pins). Nothing in this tree may run install scripts.
+# 3. Patch out the alternative region, mirror and proxy routes, put every
+#    market route behind DSH authentication, add file: catalog support, drop
+#    the unused TypeScript sources, and fail if any mirror host remains.
+# 4. Prove the route authentication on the patched package.
+RUN set -eux; \
+    node -e 'const [major, minor] = process.argv[1].split(".").map(Number); if (!(major > 11 || (major === 11 && minor >= 19))) { console.error("npm >= 11.19 is required (--strict-allow-scripts), found " + process.argv[1]); process.exit(1) }' "$(npm --version)"; \
+    node /src/scripts/check-plugin-allowlist.mjs --online; \
+    mkdir -p /opt/dshmarket-install; \
+    cp /src/market/package.json /src/market/package-lock.json /src/market/.npmrc /opt/dshmarket-install/; \
+    cd /opt/dshmarket-install; \
+    npm ci --omit=dev --no-audit --no-fund --strict-allow-scripts --ignore-scripts; \
+    test "$(node -p 'require("./node_modules/dshmarket/package.json").version')" = "${DSH_MARKET_VERSION}"; \
+    test "$(node -p 'require("/src/market/package-lock.json").packages["node_modules/dshmarket"].integrity')" \
+       = "$(node -p 'require("/src/market/plugin-allowlist.lock.json").find(e => e.name === "dshmarket").integrity')"; \
+    test -f node_modules/dshmarket/LICENSE; \
+    node /src/image/patches/dshmarket-hardening.mjs node_modules/dshmarket; \
+    rm -rf node_modules/dshmarket/src; \
+    sh /src/scripts/check-no-mirror-hosts node_modules/dshmarket; \
+    node /src/tests/market-routes-auth.test.mjs node_modules/dshmarket; \
+    npm cache clean --force
 
 FROM ${BASE_IMAGE}
+# Fail closed if the placeholder base was not replaced. FROM cannot pull it
+# either; this keeps the error explicit.
+ARG BASE_IMAGE
+RUN case "${BASE_IMAGE}" in *@sha256:0000000000000000000000000000000000000000000000000000000000000000) \
+      echo "BASE_IMAGE is the placeholder digest; pass the tested image as BASE_IMAGE" >&2; exit 1 ;; esac
 
 ARG DSH_MARKET_VERSION=1.66.9
-ARG MARKET_IMAGE_VERSION=0.2.2-rc.3-r1-market.1
+ARG MARKET_IMAGE_VERSION=0.2.2-rc.3-h1-market
 
 LABEL org.opencontainers.image.version="${MARKET_IMAGE_VERSION}" \
-      io.github.runzhliu.deepseek-harness.variant="community-market" \
-      io.github.runzhliu.deepseek-harness.dshmarket-version="${DSH_MARKET_VERSION}"
+      io.github.cc-gkb.deepseek-harness-hardened.variant="market" \
+      io.github.cc-gkb.deepseek-harness-hardened.dshmarket-version="${DSH_MARKET_VERSION}"
 
-COPY --from=market-installer /opt/dshmarket /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/dshmarket
-COPY --chown=node:node web.market.cordis.patch.yml /opt/deepseek-harness/web.cordis.patch.yml
-COPY scripts/deepseek-harness-entrypoint /usr/local/bin/deepseek-harness-entrypoint
-COPY scripts/deepseek-harness-market-entrypoint /usr/local/bin/deepseek-harness-market-entrypoint
-COPY scripts/dsh-market-repair-store /usr/local/bin/dsh-market-repair-store
+COPY --from=market-installer /opt/dshmarket-install/node_modules/dshmarket /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/dshmarket
+# Root-owned and read-only for the node user, like the default image's.
+COPY --chmod=0644 web.market.cordis.patch.yml /opt/deepseek-harness/web.cordis.patch.yml
+COPY market/plugin-allowlist.lock.json market/catalog.json market/updates.json /opt/deepseek-harness/market/
+# Every file in the repository is mode 0644; executables get their mode here.
+COPY --chmod=0755 scripts/deepseek-harness-entrypoint /usr/local/bin/deepseek-harness-entrypoint
+COPY --chmod=0755 scripts/deepseek-harness-market-entrypoint /usr/local/bin/deepseek-harness-market-entrypoint
+COPY --chmod=0755 scripts/dsh-market-repair-store /usr/local/bin/dsh-market-repair-store
+COPY --chmod=0755 scripts/dsh-pnpm-allowlist-guard /usr/local/bin/dsh-pnpm-allowlist-guard
 
 USER root
-RUN chmod 0755 \
-      /usr/local/bin/deepseek-harness-entrypoint \
-      /usr/local/bin/deepseek-harness-market-entrypoint \
-      /usr/local/bin/dsh-market-repair-store \
+RUN chmod 0644 /opt/deepseek-harness/market/* \
+    && rm -f /usr/local/bin/pnpm /usr/local/bin/pnpx \
+    && ln -s dsh-pnpm-allowlist-guard /usr/local/bin/pnpm \
+    && ln -s dsh-pnpm-allowlist-guard /usr/local/bin/pnpx \
     && test "$(node -p 'require("/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/dshmarket/package.json").version')" = "${DSH_MARKET_VERSION}" \
-    && node -e "import('/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/dshmarket/lib/index.js')"
+    && node -e "import('/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/dshmarket/lib/index.js')" \
+    && pnpm --version
 USER node
 
-ENV npm_config_store_dir=/home/node/.dsh/pnpm-store
+# Catalog and update notes are read from the image, never from the
+# third-party catalog site. Official npm registry only; the patched market
+# has no mirror or GitHub proxy setting left.
+ENV npm_config_store_dir=/home/node/.dsh/pnpm-store \
+    npm_config_registry=https://registry.npmjs.org/ \
+    npm_config_strict_ssl=true \
+    DSHM_REGISTRY_URL=file:///opt/deepseek-harness/market/catalog.json \
+    DSHM_UPDATES_ORIGIN=file:///opt/deepseek-harness/market/updates.json
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/deepseek-harness-market-entrypoint"]
 CMD ["--profile", "web", "--patch", "/opt/deepseek-harness/web.cordis.patch.yml", "--no-open"]

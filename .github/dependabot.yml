@@ -1,10 +1,24 @@
 version: 2
 updates:
-  - package-ecosystem: docker
-    directory: /
-    schedule:
-      interval: weekly
+  # Pinned action SHAs. Dependabot rewrites the SHA and the
+  # trailing version comment together; the same change must update
+  # .github/action-pins.json, otherwise tests/workflow-check.mjs fails.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  # Committed lockfiles. A dshmarket bump also needs a matching
+  # market/plugin-allowlist.lock.json change, otherwise make check fails.
+  - package-ecosystem: npm
+    directories:
+      - /image/dsh
+      - /image/browser-use
+      - /image/superagent-pnpm
+      - /market
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

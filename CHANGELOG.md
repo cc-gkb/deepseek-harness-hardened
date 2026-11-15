@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented here.
 
+## 0.2.2-rc.3-h1 (cc-gkb/deepseek-harness-hardened) - unreleased
+
+First hardened revision, imported from runzhliu/deepseek-harness-docker at
+`52b155d`. See [UPSTREAM.md](UPSTREAM.md) for the full list of changes.
+
+- Remove the remote desktop; Browser Use drives headless Debian Chromium with
+  a per-start profile and background networking off.
+- Disable telemetry, analytics, feedback, recommendations and Liveshare; reset
+  the anonymous id on every start; patch out the remote plugin-detail fetch.
+- Use only official registries; remove the third-party npm mirror and GitHub
+  proxy routes.
+- Keep only the default, market and superagent variants; the market has a
+  fixed global region, a baked catalog and a sha512 plugin allowlist.
+- Committed lockfiles with `npm ci --strict-allow-scripts`, digest-pinned base
+  images, SHA-pinned actions, GHCR-only releases with provenance attestation
+  and cosign keyless signatures.
+
+Entries below this line are the upstream project's history, kept unchanged.
+
 ## 0.1.31 - 2026-11-13
 
 - Upgrade DSH and official Browser Use packages to `0.2.2-rc.3`, with immutable images and Helm chart `0.1.31`.

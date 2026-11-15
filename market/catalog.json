@@ -1,0 +1,31 @@
+{
+  "name": "cc-gkb deepseek-harness-hardened baked catalog",
+  "url": "https://github.com/cc-gkb/deepseek-harness-hardened",
+  "source": "market/catalog.json (generated from market/plugin-allowlist.lock.json; entry text from the awesome-dsh-plugin catalog, 2026-11-15)",
+  "updated": "2026-11-15",
+  "count": 1,
+  "categories": {
+    "market": {
+      "en": "Plugin Markets & Managers",
+      "zh": "插件市场与管理"
+    }
+  },
+  "plugins": [
+    {
+      "name": "dsh-market",
+      "owner": "dsh-market",
+      "url": "https://github.com/dsh-market/dsh-market",
+      "category": "market",
+      "description": {
+        "en": "Browse, search and install community plugins from inside DeepSeek Harness settings, with category filters, one-click updates, enable/disable, theme switching and configuration backup.",
+        "zh": "在 DeepSeek Harness 设置页内浏览、搜索并安装社区插件，支持分类筛选、一键更新与停用，以及主题切换与配置备份。"
+      },
+      "npm": "dshmarket",
+      "version": "1.66.9",
+      "capabilities": ["shell", "dynamic-code", "fs-write", "fs-read", "network", "env"],
+      "capabilityRedLines": [],
+      "install": "dsh plugin --profile web add dshmarket@1.66.9",
+      "screenshots": []
+    }
+  ]
+}

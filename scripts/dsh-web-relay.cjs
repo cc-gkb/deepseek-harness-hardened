@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-// Keep upstream DSH on loopback. Docker/Podman/Service traffic enters through
+// Keep upstream DSH on loopback. Container network traffic enters through
 // one concrete container interface, never a wildcard listener. This is a raw
 // TCP relay: tokens, cookies, Host/Origin headers, TLS and WebSockets are not
 // interpreted or rewritten here.

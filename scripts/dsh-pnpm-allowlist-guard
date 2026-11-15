@@ -1,0 +1,254 @@
+#!/usr/bin/env node
+'use strict';
+
+// pnpm front door for the market variant.
+//
+// Installed as /usr/local/bin/pnpm (and pnpx) in the market and superagent
+// images, in front of the real pnpm. DSH's plugin manager and dshmarket both
+// install plugins by running pnpm in the profile directory; this wrapper lets
+// an install through only when every package it would add is pinned in
+// /opt/deepseek-harness/market/plugin-allowlist.lock.json and the official
+// registry still reports the pinned sha512 integrity for it.
+//
+//  - pnpx, `pnpm dlx`, `pnpm create`, `pnpm exec`, `pnpm env`, `pnpm setup`,
+//    `pnpm self-update` and the other commands in REFUSED_COMMANDS are refused.
+//  - Options are allowlisted: an option the guard does not know is refused,
+//    because an unknown option that takes a value would otherwise shift which
+//    word the guard reads as the command (`--cache-dir /tmp/x add evil`).
+//  - A bare `pnpm install` installs whatever the project's package.json names,
+//    so every dependency there must be allowlisted too.
+//  - DSH_MARKET_ALLOW_UNPINNED=1 disables the check (at the operator's own
+//    risk; see SECURITY.md). It is honoured only when set in the container's
+//    own environment (PID 1), never from the environment of the process that
+//    runs pnpm, so an agent cannot switch it on for itself.
+//
+// This is a policy guard for the market UI and plugin manager, not a sandbox:
+// anything with a shell in the container can run the real pnpm directly.
+
+const { spawnSync } = require('node:child_process');
+const { readFileSync } = require('node:fs');
+const { basename, join, resolve } = require('node:path');
+
+const REAL_PNPM = '/usr/local/lib/node_modules/pnpm/bin/pnpm.cjs';
+const ALLOWLIST = '/opt/deepseek-harness/market/plugin-allowlist.lock.json';
+const PID1_ENVIRON = '/proc/1/environ';
+const REGISTRY = 'https://registry.npmjs.org';
+const STORE_DIR = '/home/node/.dsh/pnpm-store';
+// Local packages baked into the image that a profile may link.
+const LOCAL_LINKS = new Set(['link:/opt/dsh-superagent']);
+
+const INSTALL_COMMANDS = new Set(['add', 'install', 'i', 'update', 'up', 'upgrade']);
+// Commands that fetch and run code outside any lockfile, or replace pnpm or
+// Node itself.
+const REFUSED_COMMANDS = new Set([
+  'dlx', 'create', 'exec', 'x', 'env', 'setup', 'self-update', 'install-test', 'it',
+  'import', 'patch', 'patch-commit', 'patch-remove',
+]);
+
+// Options accepted before the command (pnpm's global options).
+const GLOBAL_VALUE_OPTIONS = new Set(['--dir', '-C', '--reporter', '--loglevel', '--store-dir']);
+const GLOBAL_FLAGS = new Set([
+  '--silent', '-s', '--color', '--no-color', '--version', '-v', '--help', '-h',
+  '--workspace-root', '-w',
+]);
+// Options accepted after an install command. Everything DSH's plugin
+// manager, dshmarket and dsh-market-repair-store pass is listed here.
+const INSTALL_VALUE_OPTIONS = new Set(['--dir', '-C', '--reporter', '--loglevel', '--store-dir', '--registry']);
+const INSTALL_FLAGS = new Set([
+  '--save-exact', '-E', '--force', '--ignore-scripts', '--frozen-lockfile', '--no-frozen-lockfile',
+  '--prefer-offline', '--json', '--silent', '-s', '--color', '--no-color',
+]);
+// --config.<key>=<value> overrides accepted on install commands.
+const CONFIG_KEYS = new Set([
+  'minimum-release-age', 'minimumReleaseAge', 'auto-install-peers', 'fetchTimeout', 'fetch-timeout',
+  'fetch-retries', 'lockfile', 'registry',
+]);
+
+function runRealPnpm(args) {
+  const result = spawnSync(process.execPath, [REAL_PNPM, ...args], { stdio: 'inherit' });
+  if (result.error) {
+    console.error(`pnpm guard: cannot run pnpm: ${result.error.message}`);
+    return 1;
+  }
+  if (result.signal) {
+    process.kill(process.pid, result.signal);
+  }
+  return result.status ?? 1;
+}
+
+// The operator's switch, read from PID 1 (tini in the image), whose
+// environment is what `docker run -e` / compose `environment:` set.
+function allowUnpinned(environPath = PID1_ENVIRON) {
+  let raw;
+  try {
+    raw = readFileSync(environPath);
+  } catch {
+    return false;
+  }
+  return raw.toString('utf8').split('\0').includes('DSH_MARKET_ALLOW_UNPINNED=1');
+}
+
+function parse(args) {
+  let command = null;
+  const positionals = [];
+  const registries = [];
+  const errors = [];
+  let dir = null;
+  for (let i = 0; i < args.length; i++) {
+    const argument = args[i];
+    if (argument === '--') {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
+    if (argument.startsWith('-') && argument !== '-') {
+      const [flag, inline] = argument.split(/=(.*)/s, 2);
+      const before = command === null;
+      const install = INSTALL_COMMANDS.has(command);
+      // Boolean install flags cannot shift the command word, so they are
+      // accepted before it too (dshmarket passes some there).
+      const valueOptions = before ? new Set([...GLOBAL_VALUE_OPTIONS, '--registry']) : INSTALL_VALUE_OPTIONS;
+      const flags = before ? new Set([...GLOBAL_FLAGS, ...INSTALL_FLAGS]) : INSTALL_FLAGS;
+      let value = inline;
+      if (valueOptions.has(flag)) {
+        if (value === undefined) value = args[++i];
+        if (value === undefined) errors.push(`option ${flag} needs a value`);
+      } else if (/^--config\.[A-Za-z-]+$/.test(flag) && (before || install)) {
+        const key = flag.slice('--config.'.length);
+        if (!CONFIG_KEYS.has(key)) errors.push(`unsupported option ${flag}`);
+        else if (inline === undefined) errors.push(`option ${flag} needs =<value>`);
+      } else if (/^--@[^:]+:registry$/.test(flag)) {
+        if (value === undefined) value = args[++i];
+      } else if (flags.has(flag) && inline === undefined) {
+        // known flag
+      } else if (before || install) {
+        errors.push(`unsupported option ${flag}`);
+      }
+      if (flag === '--registry' || flag === '--config.registry' || /^--@[^:]+:registry$/.test(flag)) registries.push(value);
+      if (flag === '--store-dir' && value !== STORE_DIR) errors.push(`refusing a store directory other than ${STORE_DIR}`);
+      if (flag === '--dir' || flag === '-C') dir = value;
+      continue;
+    }
+    if (command === null) command = argument;
+    else positionals.push(argument);
+  }
+  return { command, positionals, registries, errors, dir };
+}
+
+// name@version, @scope/name@version, npm:name@version
+function splitSpec(spec) {
+  const plain = spec.startsWith('npm:') ? spec.slice(4) : spec;
+  const at = plain.lastIndexOf('@');
+  if (at <= 0) return { name: plain, version: null };
+  return { name: plain.slice(0, at), version: plain.slice(at + 1) };
+}
+
+async function registryIntegrity(name, version) {
+  const encoded = name.startsWith('@') ? '@' + encodeURIComponent(name.slice(1)) : encodeURIComponent(name);
+  const response = await fetch(`${REGISTRY}/${encoded}/${encodeURIComponent(version)}`, {
+    headers: { accept: 'application/json' },
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const meta = await response.json();
+  return meta.dist && meta.dist.integrity;
+}
+
+async function checkSpec(spec, allowlist, lookup) {
+  if (LOCAL_LINKS.has(spec)) return null;
+  const github = allowlist.find(entry => entry.source !== 'registry.npmjs.org' && entry.source === spec);
+  if (github) return null;
+  const { name, version } = splitSpec(spec);
+  const entry = allowlist.find(candidate => candidate.name === name && candidate.source === 'registry.npmjs.org');
+  if (!entry) return `${spec} is not in the plugin allowlist`;
+  if (version !== entry.version) return `${spec} is not pinned to the allowlisted version ${name}@${entry.version}`;
+  let integrity;
+  try {
+    integrity = await lookup(name, version);
+  } catch (error) {
+    return `cannot verify ${name}@${version} against registry.npmjs.org: ${error.message}`;
+  }
+  if (integrity !== entry.integrity) return `${name}@${version}: registry integrity ${integrity} does not match the allowlist`;
+  return null;
+}
+
+// The specs a bare `pnpm install` would install, from the project manifest.
+function manifestSpecs(projectDir) {
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(join(projectDir, 'package.json'), 'utf8'));
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return { specs: [] };
+    return { error: `cannot read ${join(projectDir, 'package.json')}: ${error.message}` };
+  }
+  const specs = [];
+  for (const field of ['dependencies', 'optionalDependencies', 'devDependencies', 'peerDependencies']) {
+    const deps = manifest[field];
+    if (deps === undefined) continue;
+    if (deps === null || typeof deps !== 'object' || Array.isArray(deps)) return { error: `${field} in package.json is not an object` };
+    for (const [name, range] of Object.entries(deps)) {
+      if (typeof range !== 'string') return { error: `${field}.${name} in package.json is not a string` };
+      // Protocol specs (link:, file:, npm:, github:, https:, ...) are checked
+      // as written; plain ranges as name@range, which must equal the pin.
+      specs.push(range.includes(':') ? range : `${name}@${range}`);
+    }
+  }
+  return { specs };
+}
+
+async function check(parsed, options = {}) {
+  if (parsed.invokedAs === 'pnpx') return 'refusing pnpx (it downloads and runs packages outside any lockfile)';
+  if (parsed.errors.length > 0) return `refusing: ${parsed.errors[0]}`;
+  if (REFUSED_COMMANDS.has(parsed.command)) return `refusing "pnpm ${parsed.command}"`;
+  for (const registry of parsed.registries) {
+    if (typeof registry !== 'string' || registry.replace(/\/+$/, '') !== REGISTRY) {
+      return `refusing a non-official registry: ${registry}`;
+    }
+  }
+  if (!INSTALL_COMMANDS.has(parsed.command)) return null;
+  const allowlist = JSON.parse(readFileSync(options.allowlistPath || ALLOWLIST, 'utf8'));
+  const lookup = options.registryIntegrity || registryIntegrity;
+  let specs = parsed.positionals;
+  if (specs.length === 0) {
+    if (parsed.command !== 'install' && parsed.command !== 'i') {
+      return `refusing "pnpm ${parsed.command}" without explicit pinned packages`;
+    }
+    // A bare install restores what package.json names: check every entry.
+    const projectDir = resolve(options.cwd || process.cwd(), parsed.dir || '.');
+    const found = manifestSpecs(projectDir);
+    if (found.error) return `refusing a bare install: ${found.error}`;
+    specs = found.specs;
+  }
+  for (const spec of specs) {
+    const refusal = await checkSpec(spec, allowlist, lookup);
+    if (refusal !== null) return refusal;
+  }
+  return null;
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const parsed = { ...parse(args), invokedAs: basename(process.argv[1] || '') };
+  if (allowUnpinned()) {
+    process.exitCode = parsed.invokedAs === 'pnpx'
+      ? runRealPnpm(['dlx', ...args])
+      : runRealPnpm(args);
+    return;
+  }
+  const refusal = await check(parsed);
+  if (refusal !== null) {
+    console.error(`pnpm guard: ${refusal}.`);
+    console.error('pnpm guard: only plugins pinned in market/plugin-allowlist.lock.json can be installed in this image; the operator can set DSH_MARKET_ALLOW_UNPINNED=1 on the container to install others at their own risk.');
+    process.exitCode = 1;
+    return;
+  }
+  process.exitCode = runRealPnpm(args);
+}
+
+if (require.main === module) {
+  main().catch(error => {
+    console.error(`pnpm guard: ${error.message}`);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { parse, splitSpec, check, allowUnpinned, manifestSpecs, REFUSED_COMMANDS };

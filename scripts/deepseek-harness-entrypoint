@@ -2,15 +2,61 @@
 set -u
 
 dsh_pid=""
-desktop_pids=""
+browser_supervisor_pid=""
 relay_pid=""
 
-if [ -z "${CHROME_USER_DATA_DIR:-}" ]; then
-  if [ "${CHROMIUM_FLAVOR:-debian}" = ungoogled ]; then
-    CHROME_USER_DATA_DIR="${DSH_HOME}/chrome-profile-ungoogled"
-  else
-    CHROME_USER_DATA_DIR="${DSH_HOME}/chrome-profile"
+# ---------------------------------------------------------------------------
+# Privacy defaults
+# ---------------------------------------------------------------------------
+
+# The desktop profile enables product analytics rows. This image only
+# supports the web profile family; refuse an explicit desktop profile.
+if [ "${DSH_PROFILE:-}" = desktop ]; then
+  echo "DSH_PROFILE=desktop is not supported by this image (it enables product analytics)" >&2
+  exit 64
+fi
+previous_argument=""
+for argument in "$@"; do
+  if [ "${previous_argument}" = --profile ] && [ "${argument}" = desktop ]; then
+    echo "--profile desktop is not supported by this image (it enables product analytics)" >&2
+    exit 64
   fi
+  case "${argument}" in
+    --profile=desktop)
+      echo "--profile desktop is not supported by this image (it enables product analytics)" >&2
+      exit 64
+      ;;
+  esac
+  previous_argument="${argument}"
+done
+
+# Telemetry stays off even if an operator clears the image ENV by mistake.
+export DSH_TELEMETRY_DISABLED="${DSH_TELEMETRY_DISABLED:-1}"
+if [ -z "${DSH_TELEMETRY_DISABLED}" ]; then
+  export DSH_TELEMETRY_DISABLED=1
+fi
+export DSH_TELEMETRY_OTLP_URL="${DSH_TELEMETRY_OTLP_URL:-http://127.0.0.1:9/disabled}"
+export DSH_PRODUCT_ANALYTICS_OTLP_URL="${DSH_PRODUCT_ANALYTICS_OTLP_URL:-http://127.0.0.1:9/disabled}"
+export NPM_CONFIG_REGISTRY="${NPM_CONFIG_REGISTRY:-https://registry.npmjs.org/}"
+
+# A fresh anonymous identity on every container start. DSH recreates the
+# file with a new random UUID when it needs one.
+if [ -n "${DSH_HOME:-}" ]; then
+  rm -f -- "${DSH_HOME}/.anonymous-user-id"
+fi
+
+# ---------------------------------------------------------------------------
+# Headless browser for Browser Use
+# ---------------------------------------------------------------------------
+
+# The agent gets its own Chromium profile that no human ever logs into. It is
+# recreated empty on every start so cookies or logins never persist, unless an
+# operator opts in with DSH_BROWSER_PERSIST_PROFILE=1. A directory supplied
+# through CHROME_USER_DATA_DIR is never deleted.
+chrome_profile_managed=0
+if [ -z "${CHROME_USER_DATA_DIR:-}" ]; then
+  CHROME_USER_DATA_DIR="${DSH_HOME}/chrome-profile-agent"
+  chrome_profile_managed=1
   export CHROME_USER_DATA_DIR
 fi
 
@@ -34,10 +80,6 @@ install_browser_plugins() {
   dsh_modules=/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules
 
   install_profile_package_link \
-    "${profile_modules}/@runzhliu/dsh-browser-desktop" \
-    /opt/deepseek-harness/plugins/dsh-browser-desktop \
-    'browser desktop plugin'
-  install_profile_package_link \
     "${profile_modules}/@deepseek-ai/dsh-browser-use" \
     "${dsh_modules}/@deepseek-ai/dsh-browser-use" \
     'official Browser Use service'
@@ -49,24 +91,12 @@ install_browser_plugins() {
 
 stop_children() {
   trap - INT TERM HUP
-  if [ -n "${dsh_pid}" ]; then
-    kill -TERM "${dsh_pid}" 2>/dev/null || true
-  fi
-  if [ -n "${relay_pid}" ]; then
-    kill -TERM "${relay_pid}" 2>/dev/null || true
-  fi
-  for child_pid in ${desktop_pids}; do
+  for child_pid in ${dsh_pid} ${relay_pid} ${browser_supervisor_pid}; do
     kill -TERM "${child_pid}" 2>/dev/null || true
   done
-  if [ -n "${dsh_pid}" ]; then
-    wait "${dsh_pid}" 2>/dev/null || true
-  fi
-  for child_pid in ${desktop_pids}; do
+  for child_pid in ${dsh_pid} ${browser_supervisor_pid} ${relay_pid}; do
     wait "${child_pid}" 2>/dev/null || true
   done
-  if [ -n "${relay_pid}" ]; then
-    wait "${relay_pid}" 2>/dev/null || true
-  fi
 }
 
 handle_signal() {
@@ -89,13 +119,15 @@ run_browser() {
   trap stop_browser INT TERM HUP
 
   while :; do
+    # CDP listens on container loopback only (see SECURITY.md). Nothing publishes
+    # port 9222; compose and the Dockerfile expose 3080 only.
     chromium-docker \
+      --headless=new \
       --user-data-dir="${CHROME_USER_DATA_DIR}" \
       --password-store=basic \
       --remote-debugging-address=127.0.0.1 \
       --remote-debugging-port=9222 \
-      --window-position=0,0 \
-      --window-size="${desktop_width},${desktop_height}" \
+      --window-size="${DSH_BROWSER_WINDOW_SIZE:-1440,900}" \
       --no-first-run \
       --no-default-browser-check \
       --hide-crash-restore-bubble \
@@ -113,65 +145,27 @@ run_browser() {
   done
 }
 
-start_desktop() {
-  desktop_width="${DSH_DESKTOP_WIDTH:-1440}"
-  desktop_height="${DSH_DESKTOP_HEIGHT:-900}"
-  desktop_depth="${DSH_DESKTOP_DEPTH:-24}"
-  desktop_logs=/tmp/dsh-desktop
+start_browser() {
+  browser_logs=/tmp/dsh-browser
 
-  mkdir -p "${desktop_logs}" "${XDG_RUNTIME_DIR}" "${CHROME_USER_DATA_DIR}"
+  mkdir -p "${browser_logs}" "${XDG_RUNTIME_DIR}"
   chmod 0700 "${XDG_RUNTIME_DIR}"
 
+  if [ "${chrome_profile_managed}" = 1 ] && [ "${DSH_BROWSER_PERSIST_PROFILE:-0}" != "1" ]; then
+    rm -rf -- "${CHROME_USER_DATA_DIR}"
+  fi
+  mkdir -p "${CHROME_USER_DATA_DIR}"
+  chmod 0700 "${CHROME_USER_DATA_DIR}"
+
   # A container killed during a browser write can leave Chromium singleton
-  # locks behind in the persistent profile.
+  # locks behind in a persisted profile.
   rm -f \
     "${CHROME_USER_DATA_DIR}/SingletonCookie" \
     "${CHROME_USER_DATA_DIR}/SingletonLock" \
     "${CHROME_USER_DATA_DIR}/SingletonSocket"
 
-  Xvfb "${DISPLAY}" \
-    -screen 0 "${desktop_width}x${desktop_height}x${desktop_depth}" \
-    -ac -nolisten tcp >"${desktop_logs}/xvfb.log" 2>&1 &
-  xvfb_pid=$!
-  desktop_pids="${xvfb_pid}"
-
-  display_attempt=0
-  until xdpyinfo -display "${DISPLAY}" >/dev/null 2>&1; do
-    if ! kill -0 "${xvfb_pid}" 2>/dev/null; then
-      echo "Xvfb exited before the virtual display became ready" >&2
-      cat "${desktop_logs}/xvfb.log" >&2
-      return 1
-    fi
-    display_attempt=$((display_attempt + 1))
-    if [ "${display_attempt}" -ge 50 ]; then
-      echo "timed out waiting for virtual display ${DISPLAY}" >&2
-      return 1
-    fi
-    sleep 0.1
-  done
-
-  openbox >"${desktop_logs}/openbox.log" 2>&1 &
-  openbox_pid=$!
-  desktop_pids="${desktop_pids} ${openbox_pid}"
-
-  x11vnc \
-    -display "${DISPLAY}" \
-    -forever -shared -repeat -noxdamage \
-    -rfbport 5900 -localhost -nopw \
-    >"${desktop_logs}/x11vnc.log" 2>&1 &
-  x11vnc_pid=$!
-  desktop_pids="${desktop_pids} ${x11vnc_pid}"
-
-  websockify \
-    --web=/usr/share/novnc \
-    6080 127.0.0.1:5900 \
-    >"${desktop_logs}/novnc.log" 2>&1 &
-  novnc_pid=$!
-  desktop_pids="${desktop_pids} ${novnc_pid}"
-
-  run_browser >"${desktop_logs}/chromium.log" 2>&1 &
+  run_browser >"${browser_logs}/chromium.log" 2>&1 &
   browser_supervisor_pid=$!
-  desktop_pids="${desktop_pids} ${browser_supervisor_pid}"
 }
 
 trap handle_signal INT TERM HUP
@@ -194,8 +188,8 @@ if [ "${is_web}" = 1 ]; then
 fi
 
 if [ "${is_web}" = 1 ] \
-    && [ "${DSH_DESKTOP_ENABLED:-1}" = "1" ]; then
-  start_desktop || {
+    && [ "${DSH_BROWSER_ENABLED:-1}" = "1" ]; then
+  start_browser || {
     stop_children
     exit 1
   }

@@ -1,23 +1,35 @@
 # Contributing
 
-Thanks for improving this community container project.
+This is an unofficial hardened derivative of
+runzhliu/deepseek-harness-docker (see [UPSTREAM.md](UPSTREAM.md)). Before
+opening a pull request:
 
-Before opening a pull request:
+1. Keep `@deepseek-ai/dsh` pinned through `DSH_VERSION` and the committed
+   lockfile in `image/dsh/`, and give every container change a new
+   `IMAGE_VERSION` (`-h<N>`). Never reuse a published tag.
+2. Change npm dependencies only by regenerating the committed lockfiles with
+   the npm version bundled in the pinned Node image. Every install must stay
+   `npm ci --strict-allow-scripts`; add an `allowScripts` entry only for an
+   exact package version whose install script was reviewed.
+3. Keep base images pinned by digest and workflow actions pinned by full
+   commit SHA (with the version in a trailing comment).
+4. Adding a plugin to `market/plugin-allowlist.lock.json` (name, exact version,
+   sha512 from registry.npmjs.org) is a trust decision that needs a separate
+   review. Run `make allowlist-check-online`.
+5. Do not reintroduce a remote desktop, telemetry, feedback upload, third-party
+   registry mirrors or proxies, or a publish target other than GHCR.
+6. Preserve the local-only Web security posture: no public Ingress,
+   LoadBalancer, unrestricted host port, Docker socket mount, `privileged` or
+   extra capabilities.
+7. Run `make check` (offline) and, with Docker, `make build smoke`,
+   `make market-build market-smoke` and `make superagent-build
+   superagent-smoke`. Test native dependencies on both `linux/amd64` and
+   `linux/arm64` when changing Node, Debian, npm or DSH versions.
+8. Update both `README.md` and `README.en.md`, and `UPSTREAM.md` when the
+   difference from upstream changes.
+9. Commit every file as a regular text file with mode 0644 (no executable
+   bit, no binaries, no symlinks; `make file-check`). Run scripts through
+   their interpreter (`sh`, `bash`, `node`); the Dockerfiles set the mode of
+   anything executable inside the image with `COPY --chmod=0755`.
 
-1. Keep `@deepseek-ai/dsh` pinned through `DSH_VERSION`, and assign every container change a separate immutable `IMAGE_VERSION`; never reuse a published tag or switch to an unbounded `latest` install.
-2. Preserve the local-only Web security posture. Do not add a public Ingress, LoadBalancer, unrestricted host port, Docker socket mount, `privileged`, or extra Linux capabilities.
-3. Run `make verify`, `make build`, and `make smoke`; changes to the privacy variant must also pass `make ungoogled-build` and `make ungoogled-smoke`. `make verify` includes the cross-file version consistency check.
-4. Test native dependencies on both `linux/amd64` and `linux/arm64` when changing Node, Debian, npm, or DSH versions.
-5. Update both `README.md` and `README.en.md` when behavior or commands change.
-6. Keep `plugins/dsh-browser-desktop` publishable on its own: run `make plugin-check`, avoid container-only imports, and document any new companion-service requirement.
-7. When following an upstream release, refresh the README screenshots from the tested version in Light mode. Use an isolated demo container without private models, credentials, or sessions; visually inspect the captures and update the version/date captions in both READMEs. Do not present an older screenshot as the current release.
-
-The optional ungoogled-chromium build must keep its version and per-architecture SHA256 values pinned. Do not replace its contributor artifacts, advance their version, or add another architecture without re-running the full browser/noVNC smoke test and reviewing the upstream artifact source. The Debian Chromium image remains the default unless the project's supply-chain policy changes explicitly.
-
-For reproducible screenshots, dispatch `capture-readme.yml` with the exact published DSH version and container revision. It pulls the market image, uses temporary state and loopback-only ports, tests navigation, the provider directory, market metadata, noVNC and draft recovery, then uploads three real Light captures and a provenance JSON file. The driver is pinned; the runner's maintained Chrome is used and its actual version is recorded. Download and visually inspect every image before committing it; the workflow never pushes README changes or configures a model. Update the capture date/version in both READMEs and `assets/README.md` after verification. No private volume, provider Secret, or real workspace may be attached to this job.
-
-Run `make upstream-check` when reviewing an upstream DSH release. A GitHub tag alone is not sufficient for this project: the same version must exist as an installable `@deepseek-ai/dsh` npm artifact before changing `DSH_VERSION`.
-
-The public image and plugin must not contain private provider endpoints, credentials, company-internal skills, or personal workspace mounts. Keep machine-specific Compose additions in the git-ignored `compose.local.yaml`.
-
-Please report upstream Harness defects to the upstream channel described by its contribution guide. Issues specific to the Dockerfile, Compose file, Helm chart, or this documentation belong in this project.
+Report upstream Harness defects through the upstream contribution guide.
