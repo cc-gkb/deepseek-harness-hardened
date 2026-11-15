@@ -1,0 +1,17 @@
+.env
+.env.lan
+.DS_Store
+*.log
+.bash_history
+.dsh-doctor/
+.local/
+.npm/
+Downloads/
+workspace/
+dsh-lan-root.crt
+
+# Machine-local Compose mounts and private extensions are never published.
+compose.local.yaml
+skills/
+test/.npm-cache/
+test/
