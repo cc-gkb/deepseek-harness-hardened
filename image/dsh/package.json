@@ -6,7 +6,7 @@
   "license": "MIT",
   "dependencies": {
     "@deepseek-ai/dsh": "0.2.2-rc.3",
-    "pnpm": "10.15.1"
+    "pnpm": "12.25.1"
   },
   "allowScripts": {
     "@deepseek-ai/dsh-subprocess-local@0.2.2-rc.3": true,
