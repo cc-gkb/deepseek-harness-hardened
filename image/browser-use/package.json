@@ -5,7 +5,7 @@
   "description": "Locked install of the official DSH Browser Use packages, merged into the DSH tree at image build. Generated lockfile; see UPSTREAM.md.",
   "license": "MIT",
   "dependencies": {
-    "@deepseek-ai/dsh-browser-use": "0.2.2-rc.3",
+    "@deepseek-ai/dsh-browser-use": "0.2.2-rc.5",
     "@deepseek-ai/dsh-experimental-browser-use-playwright-mcp": "0.2.2-rc.3"
   }
 }
