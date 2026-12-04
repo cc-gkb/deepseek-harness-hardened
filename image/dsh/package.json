@@ -5,7 +5,7 @@
   "description": "Locked install of the DeepSeek Harness CLI and pnpm for the hardened image. Generated lockfile; see UPSTREAM.md.",
   "license": "MIT",
   "dependencies": {
-    "@deepseek-ai/dsh": "0.2.2-rc.3",
+    "@deepseek-ai/dsh": "0.2.2-rc.5",
     "pnpm": "10.15.1"
   },
   "allowScripts": {
